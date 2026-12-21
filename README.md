@@ -2,15 +2,18 @@
 
 Order food from any AI assistant over MCP. A food-ordering backend (restaurants, menus, carts, orders), an authenticated MCP server that exposes it as tools, and a chat app (Genie) that uses those tools. Allergen, diet and spend rules are enforced in code, so a misbehaving model or a prompt-injected restaurant description cannot break them.
 
-**Status:** Day 1 of 7 done (auth, seed data, search, menu). Sections marked *coming* are not built yet. See `phases.md`.
+**Status:** Day 2 of 7 done (cart, order preview/place/track/cancel, status simulator). Sections marked *coming* are not built yet. See `phases.md`.
 
-**Live demo:** *coming (deploy on Day 2)*
+**Live demo:** *pending deploy confirmation; no public URL is claimed until it is verified.*
 
 ## Features
 - Create a user with a profile (diet, allergens, city, budget) and get a bearer token.
 - Search restaurants by city, cuisine, rating, price, open status and ETA. Results show only places with at least one dish safe for you.
 - Menus mark each dish as safe or not for your profile, with the reason.
-- *Coming:* cart, order preview with confirmation id, place, track and cancel orders, an order-status simulator.
+- Cart: add, view, remove, clear. One restaurant per cart, closed restaurants and unsafe dishes are blocked.
+- Order preview returns a server-side confirmation id (10-minute TTL, single use, bound to the cart).
+- Place, track and cancel. Cancel is allowed only before `PREPARING`.
+- Status simulator derives `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` from `placed_at`; no worker.
 - *Coming:* MCP server at `/mcp` with 8 typed tools.
 - *Coming:* Genie chat with streaming, visible tool calls and a live cart panel.
 
@@ -69,10 +72,12 @@ The agent can only act through MCP tools, so it gets the same guardrails as any 
 ## Project structure
 ```
 data/        Provided dataset (restaurants, dishes, intents)
-src/lib/     db (schema + seed), auth (tokens), geo (ETA), safety (diet/allergen rules), commerce (search, menu)
-src/app/api/ REST routes: eval/token, auth/signup, me, restaurants, restaurants/:id/menu
-tests/       vitest unit tests
-scripts/     seed and eval scripts (coming)
+src/lib/     db (schema + seed), auth (tokens), geo (ETA), safety (diet/allergen rules),
+             commerce (search, menu), cart, orders, simulator, errors (structured errors), http
+src/app/api/ REST routes: eval/token, auth/signup, me, restaurants, restaurants/:id/menu,
+             cart, cart/:dishId, orders, orders/preview, orders/:id, orders/:id/cancel
+tests/       vitest tests: safety/ETA, cart, orders, simulator
+scripts/     seed.ts (eval.ts coming)
 ```
 
 ## Setup
@@ -103,7 +108,7 @@ Diets: `veg`, `jain`, `eggetarian`, `nonveg`. Cities: Bengaluru, Mumbai, Delhi, 
 *Coming (Genie UI on Day 5).*
 
 ## API
-All routes except the two token routes need `Authorization: Bearer <token>`. Errors are JSON `{error, message}`.
+All routes except the two token routes need `Authorization: Bearer <token>`. Errors are JSON `{error, message, hint}` with codes from `rules.md`.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -112,28 +117,38 @@ All routes except the two token routes need `Authorization: Bearer <token>`. Err
 | GET / PATCH | `/api/me` | Read / update profile |
 | GET | `/api/restaurants` | Query: `city`, `cuisine`, `q`, `max_price_band`, `min_rating`, `max_eta`, `open_only`, `safe_only` (default true) |
 | GET | `/api/restaurants/:id/menu` | Query: `max_price`, `spice_min`, `q`, `safe_only` |
+| GET / POST / DELETE | `/api/cart` | View / add `{dish_id, qty?}` / clear |
+| DELETE | `/api/cart/:dishId` | Remove one dish |
+| POST | `/api/orders/preview` | Re-validate cart, return `confirmation_id` (TTL 10 min) |
+| POST | `/api/orders` | Place `{confirmation_id, acknowledge?}`; `acknowledge` required above ₹2,000 |
+| GET | `/api/orders` | Recent orders for the token's user |
+| GET | `/api/orders/:id` | Track status, ETA and timeline |
+| POST | `/api/orders/:id/cancel` | Cancel before `PREPARING` |
 
-Cart, order and MCP tool docs: *coming*.
+MCP tool docs: *coming Day 3*.
 
 ## Engineering decisions
 - **One deployment** for API, MCP and UI: one link, one codebase, no CORS.
 - **Safety rules in one module** with a TypeScript and a SQL version, so search, cart and order checks cannot drift apart.
 - **Tokens stored as sha256 hashes**, so a database leak does not leak usable tokens.
-- **Order status computed from time since placing** (coming), not a background worker, so it works on serverless and is testable.
-- **Confirmation id stored server-side** (coming): the model cannot invent one, which makes "confirm before ordering" a code rule, not a prompt wish.
+- **Cart ETA uses the slowest dish** plus travel, so a mixed order is not promised too early.
+- **Order status computed from time since placing**, not a background worker, so it works on serverless and tests can pass a clock.
+- **Confirmation id stored server-side**: the model cannot invent one, which makes "confirm before ordering" a code rule, not a prompt wish. The row is consumed by one atomic `UPDATE` guarded by user, expiry and cart hash.
+- **Cancel window is before `PREPARING`** (first 5 minutes), matching the lifecycle rule.
 - **Default delivery address is the city centre** for ETA. A real address book is out of scope.
 
 More in `DECISIONS.md`.
 
 ## Testing
 ```
-npm test          # unit tests: diet/allergen rules, ETA
+npm test          # 24 tests: safety/ETA, cart, orders, simulator
 npx tsc --noEmit  # type check
 ```
-Order, MCP, injection and isolation tests: *coming Days 2-4*. Eval results: *coming Day 6*.
+MCP, injection and isolation tests: *coming Days 3-4*. Eval results: *coming Day 6*.
 
 ## Limitations and next steps
-- No cart, orders or MCP yet; Genie UI not started.
+- No MCP server or Genie UI yet; live URL pending deploy verification.
+- The confirmation is consumed just before the order row is inserted; if that insert fails, the user must preview again. No double orders are possible (see `DECISIONS.md`).
 - Dataset quirks: `spice_level` includes 0 (README says 1 to 5); sample intent 6 names "Spice House 7", which matches no restaurant exactly.
 - Distance uses straight-line km at a fixed speed, not real routing.
 - Free-tier LLM limits may slow evals; the script will throttle and retry.
