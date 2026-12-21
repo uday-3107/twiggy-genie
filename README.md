@@ -1,0 +1,139 @@
+# Twiggy Genie
+
+Order food from any AI assistant over MCP. A food-ordering backend (restaurants, menus, carts, orders), an authenticated MCP server that exposes it as tools, and a chat app (Genie) that uses those tools. Allergen, diet and spend rules are enforced in code, so a misbehaving model or a prompt-injected restaurant description cannot break them.
+
+**Status:** Day 1 of 7 done (auth, seed data, search, menu). Sections marked *coming* are not built yet. See `phases.md`.
+
+**Live demo:** *coming (deploy on Day 2)*
+
+## Features
+- Create a user with a profile (diet, allergens, city, budget) and get a bearer token.
+- Search restaurants by city, cuisine, rating, price, open status and ETA. Results show only places with at least one dish safe for you.
+- Menus mark each dish as safe or not for your profile, with the reason.
+- *Coming:* cart, order preview with confirmation id, place, track and cancel orders, an order-status simulator.
+- *Coming:* MCP server at `/mcp` with 8 typed tools.
+- *Coming:* Genie chat with streaming, visible tool calls and a live cart panel.
+
+## Tech stack
+| Tech | Role |
+|---|---|
+| Next.js 15 + TypeScript | One app for REST API, MCP endpoint and chat UI |
+| Postgres (Neon in prod, PGlite locally) | Data store; same SQL in both |
+| zod | Validates every request and tool input |
+| MCP TypeScript SDK *(coming)* | Streamable HTTP MCP server |
+| Vercel AI SDK + Groq *(coming)* | Streaming agent with tool calling |
+| vitest | Tests |
+
+## Architecture
+```mermaid
+%%{init: {"theme":"base","themeVariables":{"fontFamily":"Inter, Arial","primaryColor":"#FFF8F1","primaryBorderColor":"#E4572E","primaryTextColor":"#2B1F17","lineColor":"#7A6859","edgeLabelBackground":"#FFFFFF","fontSize":"15px","clusterBkg":"#FFFFFF","clusterBorder":"#EADBC8"}}}%%
+flowchart TB
+  subgraph clients["Clients"]
+    ui["Genie web app<br/>streaming chat · tool trace · live cart"]
+    ext["Any MCP client<br/>Claude · hidden test harness"]
+  end
+
+  subgraph app["Next.js app (Vercel)"]
+    agent["Agent route /api/chat<br/>Vercel AI SDK + Groq LLM"]
+    mcp["MCP server /mcp<br/>Streamable HTTP · bearer token<br/>8 typed tools (zod)"]
+    rest["REST API /api<br/>eval/token · me · restaurants · cart · orders"]
+    guards["Guardrails (code, not prompt)<br/>allergen · diet · budget · ₹2,000 re-confirm<br/>confirmation id · injection sanitising"]
+    svc["Commerce service<br/>search · menu · cart · orders · status simulator"]
+  end
+
+  db[("Postgres<br/>Neon (prod) · PGlite (local)<br/>users · restaurants · dishes · carts · orders · confirmations")]
+  seed[/"Seed data<br/>120 restaurants · 3,000 dishes"/]
+
+  ui -- "SSE stream" --> agent
+  agent -- "MCP tool calls + Bearer" --> mcp
+  ext -- "MCP over HTTP + Bearer" --> mcp
+  ui -- "token / cart / track" --> rest
+  mcp --> guards
+  rest --> guards
+  guards --> svc
+  svc --> db
+  seed -. "loaded on first boot" .-> db
+
+  classDef client fill:#FFFFFF,stroke:#7A6859,color:#2B1F17;
+  classDef core fill:#FFF8F1,stroke:#E4572E,color:#2B1F17;
+  classDef safe fill:#FDECE7,stroke:#C0392B,stroke-width:2px,color:#2B1F17;
+  classDef store fill:#EEF7F1,stroke:#2E8B57,color:#2B1F17;
+  class ui,ext client;
+  class agent,mcp,rest,svc core;
+  class guards safe;
+  class db,seed store;
+```
+
+The agent can only act through MCP tools, so it gets the same guardrails as any other client, including the hidden tests. Details in `ARCHITECTURE.md`.
+
+## Project structure
+```
+data/        Provided dataset (restaurants, dishes, intents)
+src/lib/     db (schema + seed), auth (tokens), geo (ETA), safety (diet/allergen rules), commerce (search, menu)
+src/app/api/ REST routes: eval/token, auth/signup, me, restaurants, restaurants/:id/menu
+tests/       vitest unit tests
+scripts/     seed and eval scripts (coming)
+```
+
+## Setup
+Prerequisites: Node 20+ (tested on 22).
+```
+npm install
+PGLITE_DIR=memory npm run dev      # in-memory DB, seeds on first request
+npm test
+```
+Environment variables (all optional locally):
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | Postgres connection string. If unset, a local PGlite DB is used |
+| `PGLITE_DIR` | PGlite folder, or `memory` for a throwaway DB |
+| `GROQ_API_KEY`, `GROQ_MODEL` | Agent LLM *(coming)* |
+
+## Usage: get a test token
+```
+curl -s -X POST localhost:3000/api/eval/token \
+  -H "content-type: application/json" \
+  -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
+# {"token":"tw_..."}
+```
+Each call creates a fresh user with that profile. Use the token as `Authorization: Bearer <token>` on REST routes and, from Day 3, on `/mcp`.
+Diets: `veg`, `jain`, `eggetarian`, `nonveg`. Cities: Bengaluru, Mumbai, Delhi, Hyderabad, Chennai, Pune.
+
+## Screenshots / demo
+*Coming (Genie UI on Day 5).*
+
+## API
+All routes except the two token routes need `Authorization: Bearer <token>`. Errors are JSON `{error, message}`.
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/eval/token` | Fresh user from a profile, returns `{token}` |
+| POST | `/api/auth/signup` | Same, returns `{token, user}` |
+| GET / PATCH | `/api/me` | Read / update profile |
+| GET | `/api/restaurants` | Query: `city`, `cuisine`, `q`, `max_price_band`, `min_rating`, `max_eta`, `open_only`, `safe_only` (default true) |
+| GET | `/api/restaurants/:id/menu` | Query: `max_price`, `spice_min`, `q`, `safe_only` |
+
+Cart, order and MCP tool docs: *coming*.
+
+## Engineering decisions
+- **One deployment** for API, MCP and UI: one link, one codebase, no CORS.
+- **Safety rules in one module** with a TypeScript and a SQL version, so search, cart and order checks cannot drift apart.
+- **Tokens stored as sha256 hashes**, so a database leak does not leak usable tokens.
+- **Order status computed from time since placing** (coming), not a background worker, so it works on serverless and is testable.
+- **Confirmation id stored server-side** (coming): the model cannot invent one, which makes "confirm before ordering" a code rule, not a prompt wish.
+- **Default delivery address is the city centre** for ETA. A real address book is out of scope.
+
+More in `DECISIONS.md`.
+
+## Testing
+```
+npm test          # unit tests: diet/allergen rules, ETA
+npx tsc --noEmit  # type check
+```
+Order, MCP, injection and isolation tests: *coming Days 2-4*. Eval results: *coming Day 6*.
+
+## Limitations and next steps
+- No cart, orders or MCP yet; Genie UI not started.
+- Dataset quirks: `spice_level` includes 0 (README says 1 to 5); sample intent 6 names "Spice House 7", which matches no restaurant exactly.
+- Distance uses straight-line km at a fixed speed, not real routing.
+- Free-tier LLM limits may slow evals; the script will throttle and retry.
