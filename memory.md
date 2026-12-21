@@ -3,8 +3,8 @@
 Working log. Update at the end of every work session: what is done, what is in progress, what is next.
 
 ## Current focus
-- **Phase:** Day 2 (Tue 22 Dec): cart, orders, simulator, tests, first deploy
-- **Working on:** code and local verification done; waiting for user to commit, deploy to Vercel + Neon, and confirm the live URL
+- **Phase:** Day 2 complete and deployed; next is Day 3 (MCP server)
+- **Working on:** nothing started for Day 3
 - **Files in progress:** none
 
 ## Completed
@@ -31,17 +31,19 @@ Working log. Update at the end of every work session: what is done, what is in p
 - [x] `scripts/seed.ts`: verifies seed counts
 - [x] `tests/orders.test.ts`: 17 tests (cart rules, confirmation lifecycle, expiry, cart tamper, closed restaurant, ₹2,000, budget flag, cancel window, isolation, simulator)
 - [x] 24 tests pass; `tsc` clean; full REST flow checked on local dev (token, add, preview, place, track, cancel, reuse -> `confirmation_used`)
-- [x] `README.md` and `DECISIONS.md` updated; README does not claim a live link yet
+- [x] Neon Postgres project created in Singapore (`ap-southeast-1`), seeded once: 120 restaurants, 3000 dishes
+- [x] Vercel project deployed in `sin1` with `DATABASE_URL`
+- [x] Live smoke test passed on https://twiggy-genie-five-pi.vercel.app/ (token, add D0001, preview, place, track -> `PLACED`)
+- [x] `README.md` live link added; `DECISIONS.md` deployment entry added
 
 ## Next up
-1. User runs git commands and deploys to Vercel + Neon; confirms the live URL
-2. Update README live link after confirmation
-3. Day 3: MCP server at `/mcp` with 8 tools, bearer auth, typed zod input/output schemas, MCP Inspector check
+1. Day 3: MCP server at `/mcp` with 8 tools, bearer auth, typed zod input/output schemas, MCP Inspector check
+2. Propose any new dependency (MCP TypeScript SDK) before installing
+3. Update `memory.md`, README status and DECISIONS after Day 3
 
 ## Open items
-- Neon `DATABASE_URL` and Vercel account: needed for Tuesday's deploy
-- Seed Neon once from local with `DATABASE_URL=... npm run seed` before first deploy, so two cold starts cannot race the seed
 - `GROQ_API_KEY`, `GROQ_MODEL`: needed from Day 4 (Genie); keep out of git
+- MCP TypeScript SDK not installed yet; ask before adding
 - Update README status line and "coming" sections as each day lands
 
 ## Known issues

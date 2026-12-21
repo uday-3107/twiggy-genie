@@ -2,9 +2,9 @@
 
 Order food from any AI assistant over MCP. A food-ordering backend (restaurants, menus, carts, orders), an authenticated MCP server that exposes it as tools, and a chat app (Genie) that uses those tools. Allergen, diet and spend rules are enforced in code, so a misbehaving model or a prompt-injected restaurant description cannot break them.
 
-**Status:** Day 2 of 7 done (cart, order preview/place/track/cancel, status simulator). Sections marked *coming* are not built yet. See `phases.md`.
+**Status:** Day 2 of 7 done and deployed (cart, order preview/place/track/cancel, status simulator). Sections marked *coming* are not built yet. See `phases.md`.
 
-**Live demo:** *pending deploy confirmation; no public URL is claimed until it is verified.*
+**Live demo:** https://twiggy-genie-five-pi.vercel.app/
 
 ## Features
 - Create a user with a profile (diet, allergens, city, budget) and get a bearer token.
@@ -87,6 +87,10 @@ npm install
 PGLITE_DIR=memory npm run dev      # in-memory DB, seeds on first request
 npm test
 ```
+For Neon, seed once before the first deploy so serverless cold starts do not race the initial seed:
+```
+DATABASE_URL='postgresql://...' npm run seed
+```
 Environment variables (all optional locally):
 | Variable | Purpose |
 |---|---|
@@ -147,7 +151,7 @@ npx tsc --noEmit  # type check
 MCP, injection and isolation tests: *coming Days 3-4*. Eval results: *coming Day 6*.
 
 ## Limitations and next steps
-- No MCP server or Genie UI yet; live URL pending deploy verification.
+- No MCP server or Genie UI yet.
 - The confirmation is consumed just before the order row is inserted; if that insert fails, the user must preview again. No double orders are possible (see `DECISIONS.md`).
 - Dataset quirks: `spice_level` includes 0 (README says 1 to 5); sample intent 6 names "Spice House 7", which matches no restaurant exactly.
 - Distance uses straight-line km at a fixed speed, not real routing.
