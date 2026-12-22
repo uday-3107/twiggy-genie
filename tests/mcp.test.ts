@@ -35,16 +35,39 @@ async function withClient<T>(token: string, fn: (client: Client) => Promise<T>):
   }
 }
 
+type CallResult = {
+  content: { type: string; text?: string }[];
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+};
+
+async function rawCall(client: Client, name: string, args: Record<string, unknown>): Promise<CallResult> {
+  return (await client.callTool({ name, arguments: args })) as unknown as CallResult;
+}
+
 async function call<T = any>(client: Client, name: string, args: Record<string, unknown> = {}): Promise<T> {
-  const result = await client.callTool({ name, arguments: args });
-  if (result.isError) throw new Error(`${name} failed: ${JSON.stringify(result.structuredContent)}`);
+  const result = await rawCall(client, name, args);
+  if (result.isError) {
+    const first = result.content[0];
+    const message = first?.type === "text" ? (first.text ?? "") : JSON.stringify(result.content);
+    throw new Error(`${name} failed: ${message}`);
+  }
   return result.structuredContent as T;
 }
 
 async function errorCode(client: Client, name: string, args: Record<string, unknown>) {
-  const result = await client.callTool({ name, arguments: args });
+  const result = await rawCall(client, name, args);
   expect(result.isError).toBe(true);
-  return (result.structuredContent as { error: string }).error;
+  expect(result.structuredContent).toBeUndefined();
+  const first = result.content[0];
+  if (!first || first.type !== "text" || typeof first.text !== "string") {
+    throw new Error(`expected text error content from ${name}`);
+  }
+  const data = JSON.parse(first.text) as { error: string; message: string; hint: string };
+  expect(typeof data.error).toBe("string");
+  expect(typeof data.message).toBe("string");
+  expect(typeof data.hint).toBe("string");
+  return data.error;
 }
 
 async function addSafeDish(client: Client) {

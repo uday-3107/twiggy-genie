@@ -9,11 +9,11 @@ import * as S from "./schemas";
 
 type ToolResult = {
   content: { type: "text"; text: string }[];
-  structuredContent: Record<string, unknown>;
+  structuredContent?: Record<string, unknown>;
   isError?: boolean;
 };
 
-// Every tool returns the same JSON in a text block and in structuredContent.
+// Success returns the same JSON in a text block and in structuredContent.
 function ok(data: object): ToolResult {
   return {
     content: [{ type: "text", text: JSON.stringify(data) }],
@@ -21,10 +21,10 @@ function ok(data: object): ToolResult {
   };
 }
 
-// Tool errors are normal results the model can read and recover from, never stack traces.
+// Tool errors carry JSON only in the text block: clients validate structuredContent against outputSchema.
 function errorResult(error: string, message: string, hint: string): ToolResult {
   const data = { error, message, hint };
-  return { isError: true, content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data };
+  return { isError: true, content: [{ type: "text", text: JSON.stringify(data) }] };
 }
 
 async function run<T extends object>(fn: () => Promise<T>): Promise<ToolResult> {
