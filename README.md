@@ -2,7 +2,7 @@
 
 Order food from any AI assistant over MCP. A food-ordering backend (restaurants, menus, carts, orders), an authenticated MCP server that exposes it as tools, and a chat app (Genie) that uses those tools. Allergen, diet and spend rules are enforced in code, so a misbehaving model or a prompt-injected restaurant description cannot break them.
 
-**Status:** Day 2 of 7 done and deployed (cart, order preview/place/track/cancel, status simulator). Sections marked *coming* are not built yet. See `phases.md`.
+**Status:** Days 1–3 built. Day 3 adds the MCP server and is verified locally; the live demo currently serves Day 2 until redeployed. Sections marked *coming* are not built yet. See `phases.md`.
 
 **Live demo:** https://twiggy-genie-five-pi.vercel.app/
 
@@ -14,7 +14,7 @@ Order food from any AI assistant over MCP. A food-ordering backend (restaurants,
 - Order preview returns a server-side confirmation id (10-minute TTL, single use, bound to the cart).
 - Place, track and cancel. Cancel is allowed only before `PREPARING`.
 - Status simulator derives `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` from `placed_at`; no worker.
-- *Coming:* MCP server at `/mcp` with 8 typed tools.
+- MCP server at `/mcp`: stateless Streamable HTTP, JSON responses, bearer auth, 8 zod-typed tools. Every tool calls the same services and guardrails as the REST API.
 - *Coming:* Genie chat with streaming, visible tool calls and a live cart panel.
 
 ## Tech stack
@@ -23,7 +23,7 @@ Order food from any AI assistant over MCP. A food-ordering backend (restaurants,
 | Next.js 15 + TypeScript | One app for REST API, MCP endpoint and chat UI |
 | Postgres (Neon in prod, PGlite locally) | Data store; same SQL in both |
 | zod | Validates every request and tool input |
-| MCP TypeScript SDK *(coming)* | Streamable HTTP MCP server |
+| MCP TypeScript SDK 1.32.3 | Stateless Streamable HTTP MCP server |
 | Vercel AI SDK + Groq *(coming)* | Streaming agent with tool calling |
 | vitest | Tests |
 
@@ -73,10 +73,12 @@ The agent can only act through MCP tools, so it gets the same guardrails as any 
 ```
 data/        Provided dataset (restaurants, dishes, intents)
 src/lib/     db (schema + seed), auth (tokens), geo (ETA), safety (diet/allergen rules),
-             commerce (search, menu), cart, orders, simulator, errors (structured errors), http
-src/app/api/ REST routes: eval/token, auth/signup, me, restaurants, restaurants/:id/menu,
-             cart, cart/:dishId, orders, orders/preview, orders/:id, orders/:id/cancel
-tests/       vitest tests: safety/ETA, cart, orders, simulator
+             commerce (search, menu), cart, orders, simulator, errors (structured errors), http,
+             mcp/schemas (tool input/output schemas), mcp/server (8 tools)
+src/app/     api/ REST routes: eval/token, auth/signup, me, restaurants, restaurants/:id/menu,
+             cart, cart/:dishId, orders, orders/preview, orders/:id, orders/:id/cancel;
+             mcp/route.ts (bearer auth, stateless JSON transport)
+tests/       vitest tests: safety/ETA, cart, orders, simulator, MCP
 scripts/     seed.ts (eval.ts coming)
 ```
 
@@ -105,7 +107,7 @@ curl -s -X POST localhost:3000/api/eval/token \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 # {"token":"tw_..."}
 ```
-Each call creates a fresh user with that profile. Use the token as `Authorization: Bearer <token>` on REST routes and, from Day 3, on `/mcp`.
+Each call creates a fresh user with that profile. Use the token as `Authorization: Bearer <token>` on REST routes and `/mcp`.
 Diets: `veg`, `jain`, `eggetarian`, `nonveg`. Cities: Bengaluru, Mumbai, Delhi, Hyderabad, Chennai, Pune.
 
 ## Screenshots / demo
@@ -129,7 +131,35 @@ All routes except the two token routes need `Authorization: Bearer <token>`. Err
 | GET | `/api/orders/:id` | Track status, ETA and timeline |
 | POST | `/api/orders/:id/cancel` | Cancel before `PREPARING` |
 
-MCP tool docs: *coming Day 3*.
+## MCP endpoint
+`POST /mcp` speaks Streamable HTTP and requires `Authorization: Bearer <token>`. It is stateless: each request builds a fresh server and transport and returns one JSON response (`enableJsonResponse: true`), so there is no SSE stream. `GET` and `DELETE` return 405. Missing or invalid tokens get 401 with `WWW-Authenticate: Bearer`. The route normalises `Accept`, so JSON-only, SSE-only or missing `Accept` clients still receive JSON.
+
+| Tool | Purpose |
+|---|---|
+| `search_restaurants` | Search restaurants; unknown names return an empty list plus a hint |
+| `get_menu` | Menu with prices, ETA and safe/unsafe flags |
+| `add_to_cart` | Add a dish; allergens, diet breaks and closed restaurants are rejected |
+| `view_cart` | Current cart, total and ETA |
+| `preview_order` | Validate the cart and issue a single-use confirmation id |
+| `place_order` | Place with a confirmation id; explicit user yes and `acknowledge` above ₹2,000 |
+| `track_order` | Live status, ETA and timeline |
+| `cancel_order` | Cancel before `PREPARING` |
+
+Every tool declares zod `inputSchema` and `outputSchema`. Success returns the same JSON in `content[0].text` and `structuredContent`; errors set `isError: true` with `{error, message, hint}`. Restaurant descriptions are never returned.
+
+### Verify with MCP Inspector
+1. Start locally: `PGLITE_DIR=memory npm run dev`.
+2. Get a token and save it:
+   ```
+   TOKEN=$(curl -s -X POST localhost:3000/api/eval/token \
+     -H "content-type: application/json" \
+     -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru"}' \
+     | sed -E 's/.*"token":"([^"]+)".*/\1/')
+   ```
+3. Run `npx @modelcontextprotocol/inspector`. In the UI choose transport **Streamable HTTP**, URL `http://localhost:3000/mcp`, and add header `Authorization: Bearer <token>`.
+4. Connect, list tools (expect 8), then call `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
+
+For the deployed app, use `https://twiggy-genie-five-pi.vercel.app/mcp` after Day 3 is deployed.
 
 ## Engineering decisions
 - **One deployment** for API, MCP and UI: one link, one codebase, no CORS.
@@ -140,18 +170,20 @@ MCP tool docs: *coming Day 3*.
 - **Confirmation id stored server-side**: the model cannot invent one, which makes "confirm before ordering" a code rule, not a prompt wish. The row is consumed by one atomic `UPDATE` guarded by user, expiry and cart hash.
 - **Cancel window is before `PREPARING`** (first 5 minutes), matching the lifecycle rule.
 - **Default delivery address is the city centre** for ETA. A real address book is out of scope.
+- **MCP is stateless JSON**: fresh server and transport per request, no sessions or SSE. That fits serverless, needs no sticky routing, and returns a complete response before the transport closes. `GET`/`DELETE` are 405 because there is no standing stream to open or end.
+- **MCP tools are thin wrappers** around the same services as REST, so confirmation ids, safety and isolation stay in code. Inputs and outputs are zod schemas; outputs omit restaurant descriptions and never echo untrusted text.
 
 More in `DECISIONS.md`.
 
 ## Testing
 ```
-npm test          # 24 tests: safety/ETA, cart, orders, simulator
+npm test          # 34 tests: safety/ETA, cart, orders, simulator, MCP
 npx tsc --noEmit  # type check
 ```
-MCP, injection and isolation tests: *coming Days 3-4*. Eval results: *coming Day 6*.
+Agent and eval tests: *coming Days 4-6*. Eval results: *coming Day 6*.
 
 ## Limitations and next steps
-- No MCP server or Genie UI yet.
+- Genie UI is not built yet. Day 3 MCP code is not yet deployed to the live URL.
 - The confirmation is consumed just before the order row is inserted; if that insert fails, the user must preview again. No double orders are possible (see `DECISIONS.md`).
 - Dataset quirks: `spice_level` includes 0 (README says 1 to 5); sample intent 6 names "Spice House 7", which matches no restaurant exactly.
 - Distance uses straight-line km at a fixed speed, not real routing.

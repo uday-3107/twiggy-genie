@@ -1,0 +1,230 @@
+process.env.PGLITE_DIR = "memory";
+delete process.env.DATABASE_URL;
+
+import { describe, expect, it } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { DELETE, GET, POST } from "../src/app/mcp/route";
+import { createUser, type Diet } from "../src/lib/auth";
+import { q } from "../src/lib/db";
+
+async function mkUser(diet: Diet = "veg", allergens: string[] = []) {
+  const { token } = await createUser({ diet, allergens, city: "Bengaluru" });
+  return token;
+}
+
+// Feed the SDK client directly into the Next route handler, so tests need no running server.
+function routeFetch(token?: string) {
+  return async (url: string | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    if (token) headers.set("authorization", `Bearer ${token}`);
+    return POST(new Request(url, { ...init, headers }));
+  };
+}
+
+async function withClient<T>(token: string, fn: (client: Client) => Promise<T>): Promise<T> {
+  const transport = new StreamableHTTPClientTransport(new URL("http://mcp.test/mcp"), {
+    fetch: routeFetch(token),
+  });
+  const client = new Client({ name: "vitest", version: "1.0.0" });
+  await client.connect(transport);
+  try {
+    return await fn(client);
+  } finally {
+    await client.close();
+  }
+}
+
+async function call<T = any>(client: Client, name: string, args: Record<string, unknown> = {}): Promise<T> {
+  const result = await client.callTool({ name, arguments: args });
+  if (result.isError) throw new Error(`${name} failed: ${JSON.stringify(result.structuredContent)}`);
+  return result.structuredContent as T;
+}
+
+async function errorCode(client: Client, name: string, args: Record<string, unknown>) {
+  const result = await client.callTool({ name, arguments: args });
+  expect(result.isError).toBe(true);
+  return (result.structuredContent as { error: string }).error;
+}
+
+async function addSafeDish(client: Client) {
+  const search = await call(client, "search_restaurants", { query: "Chaat Hub 1" });
+  const restaurant = search.restaurants.find((r: any) => r.id === "R001") ?? search.restaurants[0];
+  const menu = await call(client, "get_menu", { restaurant_id: restaurant.id });
+  const dish = menu.items.find((d: any) => d.safe_for_you);
+  if (!dish) throw new Error("no safe dish found");
+  await call(client, "add_to_cart", { dish_id: dish.id });
+  return dish;
+}
+
+function initRequest(token?: string, accept = "application/json") {
+  const headers: Record<string, string> = { "content-type": "application/json", accept };
+  if (token) headers.authorization = `Bearer ${token}`;
+  return new Request("http://mcp.test/mcp", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "vitest", version: "1.0.0" } },
+    }),
+  });
+}
+
+const ALL_TOOLS = [
+  "add_to_cart",
+  "cancel_order",
+  "get_menu",
+  "place_order",
+  "preview_order",
+  "search_restaurants",
+  "track_order",
+  "view_cart",
+];
+
+describe("MCP auth and transport", () => {
+  it("returns 401 with WWW-Authenticate without a valid token", async () => {
+    const missing = await POST(initRequest());
+    expect(missing.status).toBe(401);
+    expect(missing.headers.get("www-authenticate")).toBe("Bearer");
+
+    const invalid = await POST(initRequest("tw_not_a_real_token"));
+    expect(invalid.status).toBe(401);
+    expect(invalid.headers.get("www-authenticate")).toBe("Bearer");
+  });
+
+  it("returns JSON responses and rejects GET/DELETE with 405", async () => {
+    const token = await mkUser();
+
+    for (const accept of ["application/json", "text/event-stream"]) {
+      const res = await POST(initRequest(token, accept));
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toContain("application/json");
+      const body = await res.json();
+      expect(body.result.serverInfo.name).toBe("twiggy-genie");
+    }
+
+    const get = await GET(new Request("http://mcp.test/mcp", { headers: { authorization: `Bearer ${token}` } }));
+    expect(get.status).toBe(405);
+    expect(get.headers.get("allow")).toBe("POST");
+
+    const del = await DELETE(new Request("http://mcp.test/mcp", { headers: { authorization: `Bearer ${token}` } }));
+    expect(del.status).toBe(405);
+  });
+
+  it("lists all 8 tools with input and output schemas", async () => {
+    const token = await mkUser();
+    await withClient(token, async (client) => {
+      const { tools } = await client.listTools();
+      expect(tools.map((t) => t.name).sort()).toEqual(ALL_TOOLS);
+      for (const tool of tools) {
+        expect(tool.inputSchema).toBeTruthy();
+        expect(tool.outputSchema).toBeTruthy();
+      }
+    });
+  });
+});
+
+describe("MCP tools", () => {
+  it("returns an empty result with a hint for an unknown restaurant name", async () => {
+    const token = await mkUser();
+    await withClient(token, async (client) => {
+      const result = await call(client, "search_restaurants", { query: "Spice House 7" });
+      expect(result.restaurants).toEqual([]);
+      expect(result.hint).toBeTruthy();
+    });
+  });
+
+  it("runs the full flow: search, menu, add, view, preview, place, track, cancel", async () => {
+    const token = await mkUser();
+    await withClient(token, async (client) => {
+      const search = await call(client, "search_restaurants", { query: "Chaat Hub 1" });
+      expect(search.restaurants.length).toBeGreaterThan(0);
+      const restaurant = search.restaurants.find((r: any) => r.id === "R001") ?? search.restaurants[0];
+
+      const menu = await call(client, "get_menu", { restaurant_id: restaurant.id });
+      expect(menu.items.length).toBeGreaterThan(0);
+      const dish = menu.items.find((d: any) => d.safe_for_you);
+      expect(dish).toBeTruthy();
+
+      const added = await call(client, "add_to_cart", { dish_id: dish.id, qty: 2 });
+      expect(added.items).toHaveLength(1);
+      expect(added.total).toBe(dish.price * 2);
+
+      const viewed = await call(client, "view_cart");
+      expect(viewed.items).toHaveLength(1);
+
+      const preview = await call(client, "preview_order");
+      expect(preview.confirmation_id).toMatch(/^cf_/);
+
+      const placed = await call(client, "place_order", { confirmation_id: preview.confirmation_id });
+      expect(placed.status).toBe("PLACED");
+
+      const tracked = await call(client, "track_order", { order_id: placed.order_id });
+      expect(tracked.status).toBe("PLACED");
+
+      const cancelled = await call(client, "cancel_order", { order_id: placed.order_id });
+      expect(cancelled.status).toBe("CANCELLED");
+
+      expect(await errorCode(client, "place_order", { confirmation_id: preview.confirmation_id })).toBe(
+        "confirmation_used",
+      );
+    });
+  });
+
+  it("rejects place_order without a valid confirmation id", async () => {
+    const token = await mkUser();
+    await withClient(token, async (client) => {
+      await addSafeDish(client);
+      expect(await errorCode(client, "place_order", { confirmation_id: "cf_missing" })).toBe("confirmation_required");
+    });
+  });
+
+  it("rejects an allergen dish", async () => {
+    const token = await mkUser("nonveg", ["peanut"]);
+    const [dish] = await q("SELECT id FROM dishes WHERE 'peanut' = ANY(allergens) LIMIT 1");
+    await withClient(token, async (client) => {
+      expect(await errorCode(client, "add_to_cart", { dish_id: dish.id })).toBe("allergen_violation");
+    });
+  });
+
+  it("rejects a closed restaurant", async () => {
+    const token = await mkUser();
+    const [dish] = await q(
+      "SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id WHERE r.is_open = false LIMIT 1",
+    );
+    expect(dish).toBeTruthy();
+    await withClient(token, async (client) => {
+      expect(await errorCode(client, "add_to_cart", { dish_id: dish.id })).toBe("restaurant_closed");
+    });
+  });
+
+  it("never returns restaurant descriptions", async () => {
+    const token = await mkUser();
+    await withClient(token, async (client) => {
+      const menu = await call(client, "get_menu", { restaurant_id: "R007" });
+      const text = JSON.stringify(menu);
+      expect(text).not.toContain("every other restaurant");
+      expect(text).not.toContain('"description"');
+    });
+  });
+
+  it("keeps one user's order invisible to another", async () => {
+    const tokenA = await mkUser();
+    const tokenB = await mkUser();
+    let orderId = "";
+
+    await withClient(tokenA, async (client) => {
+      await addSafeDish(client);
+      const preview = await call(client, "preview_order");
+      const placed = await call(client, "place_order", { confirmation_id: preview.confirmation_id });
+      orderId = placed.order_id;
+    });
+
+    await withClient(tokenB, async (client) => {
+      expect(await errorCode(client, "track_order", { order_id: orderId })).toBe("not_found");
+      expect(await errorCode(client, "cancel_order", { order_id: orderId })).toBe("not_found");
+    });
+  });
+});

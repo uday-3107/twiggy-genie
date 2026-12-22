@@ -3,8 +3,8 @@
 Working log. Update at the end of every work session: what is done, what is in progress, what is next.
 
 ## Current focus
-- **Phase:** Day 2 complete and deployed; next is Day 3 (MCP server)
-- **Working on:** nothing started for Day 3
+- **Phase:** Day 3 MCP server built and verified locally; next is user review, commit and deploy, then Day 4 (Genie agent)
+- **Working on:** nothing in progress; awaiting review/deploy of Day 3
 - **Files in progress:** none
 
 ## Completed
@@ -36,22 +36,32 @@ Working log. Update at the end of every work session: what is done, what is in p
 - [x] Live smoke test passed on https://twiggy-genie-five-pi.vercel.app/ (token, add D0001, preview, place, track -> `PLACED`)
 - [x] `README.md` live link added; `DECISIONS.md` deployment entry added
 
+### Phase 2 (Day 3)
+- [x] Installed exact `@modelcontextprotocol/sdk@1.32.3` (user approved); no service-logic changes
+- [x] `src/lib/mcp/schemas.ts`: zod input/output schemas for all 8 tools, compact output shapes
+- [x] `src/lib/mcp/server.ts`: `buildMcpServer(user)`, 8 tools, `AppError` → structured `isError` result, descriptions omitted
+- [x] `src/app/mcp/route.ts`: bearer auth (`401` + `WWW-Authenticate`), fresh server/transport per request, JSON-only, close in `finally`, GET/DELETE `405`
+- [x] `vitest.config.ts`: `@` → `src` alias for route imports in tests
+- [x] `tests/mcp.test.ts`: 10 tests (401, JSON/405, 8 tools + schemas, unknown name, full flow + reuse, bad confirmation, allergen, closed, no description, isolation)
+- [x] 34 tests pass; `npx tsc --noEmit` clean
+- [x] Local dev `/mcp` checked with curl JSON-RPC: `401` header, `405`, `application/json` initialize, 8 tools, R001/D0001 full flow `PLACED` → `CANCELLED`
+- [x] README (MCP section + Inspector steps), `memory.md`, `DECISIONS.md` updated
+
 ## Next up
-1. Day 3: MCP server at `/mcp` with 8 tools, bearer auth, typed zod input/output schemas, MCP Inspector check
-2. Propose any new dependency (MCP TypeScript SDK) before installing
-3. Update `memory.md`, README status and DECISIONS after Day 3
+1. User review, commit and deploy Day 3; verify live `/mcp` and Inspector; update README live-status after deploy
+2. Day 4: Genie agent with Vercel AI SDK + Groq; propose exact packages/versions before installing
+3. Wire `GROQ_API_KEY`, `GROQ_MODEL` on Vercel (not in git)
 
 ## Open items
 - `GROQ_API_KEY`, `GROQ_MODEL`: needed from Day 4 (Genie); keep out of git
-- MCP TypeScript SDK not installed yet; ask before adding
-- Update README status line and "coming" sections as each day lands
+- `npm install` reported 2 advisories (1 moderate, 1 high); not auto-fixed, revisit before submission
 
 ## Known issues
 - `spice_level` has 0 values in the dataset, though the dataset README says 1 to 5
 - Intent 6 names "Spice House 7", which matches no restaurant exactly
 - Delivery address defaults to the city centre
 - Order insert happens after confirmation consume; a rare insert failure requires a new preview (single-use prevents double orders)
-- No MCP yet, so agent-facing guardrails (budget question, injection, ₹2,000 ask) are only partly wired (Day 3-4)
+- Agent-facing guardrails (budget question, prompt-injected descriptions, ₹2,000 ask) are only expressed in tool descriptions so far; model-level checks arrive Day 4
 
 ## Decisions
 See `DECISIONS.md`.
