@@ -2,7 +2,7 @@
 
 Order food from any AI assistant over MCP. A food-ordering backend (restaurants, menus, carts, orders), an authenticated MCP server that exposes it as tools, and a chat app (Genie) that uses those tools. Allergen, diet and spend rules are enforced in code, so a misbehaving model or a prompt-injected restaurant description cannot break them.
 
-**Status:** Days 1–3 built and deployed; live MCP verified in MCP Inspector. Day 4 guardrail hardening is built and tested locally; redeploy to ship it. Sections marked *coming* are not built yet. See `phases.md`.
+**Status:** Days 1 to 4 done and live. Sections marked *coming* are not built yet. See `phases.md`.
 
 **Live demo:** https://twiggy-genie-five-pi.vercel.app/
 
@@ -188,7 +188,6 @@ npx tsc --noEmit  # type check
 Agent and eval tests: *coming*.
 
 ## Limitations and next steps
-- Day 4 guardrail changes need redeploying to the live URL.
 - Genie UI and Groq agent are not built yet.
 - The confirmation is consumed just before the order row is inserted; if that insert fails, the user must preview again. No double orders are possible (see `DECISIONS.md`).
 - Dataset quirks: `spice_level` includes 0 (README says 1 to 5); sample intent 6 names "Spice House 7", which matches no restaurant exactly.

@@ -3,7 +3,8 @@
 Working log. Update at the end of every work session: what is done, what is in progress, what is next.
 
 ## Current focus
-- **Phase:** Day 4 guardrail hardening complete and tested locally; Day 4 changes not deployed yet
+- **Phase:** Day 4 guardrail hardening complete, deployed and live-verified
+- **Next:** Day 5 — Genie chat UI and Groq agent
 - **Working on:** nothing in progress
 - **Files in progress:** none
 
@@ -48,7 +49,7 @@ Working log. Update at the end of every work session: what is done, what is in p
 - [x] 34 tests passing; `npx tsc --noEmit` clean
 - [x] Local and live MCP verified in MCP Inspector
 
-### Day 4 guardrails (local)
+### Day 4 guardrails (done, deployed, live-verified)
 - [x] `src/lib/auth.ts`: `ProfileIn` normalises known allergens, rejects unknown ones, caps lengths/budget; added default-free `ProfilePatchIn` so `PATCH /api/me` preserves omitted fields (allergens no longer wiped)
 - [x] `src/lib/orders.ts`: budget enforced at `place_order` with existing `over_limit_reconfirm` (option A); one `acknowledge: true` covers budget and ₹2,000; fresh cart total must match confirmation total; mixed-restaurant recheck in `assertOrderable`; order IDs/confirmation IDs length-checked; order names sanitised
 - [x] `src/lib/guards.ts`: `plainName` (strip control/format chars, collapse whitespace, cap 80) plus shared length/budget limits
@@ -57,17 +58,17 @@ Working log. Update at the end of every work session: what is done, what is in p
 - [x] `tests/guardrails.test.ts`: 18 tests covering diet/allergen revalidation for every diet, intents 12/19/26/33/40, PATCH allergen preservation, budget option A, 2000/2001 boundary, MCP validation errors, mixed cart, injection descriptions, name sanitising, address stripping, isolation, input hardening
 - [x] Full suite: 52 tests passing; `npx tsc --noEmit` clean
 - [x] Docs: `ARCHITECTURE.md` rule → file → test table; README guardrail/error/test updates; `rules.md` budget ask; `DECISIONS.md` entries
+- [x] Deployed and live-verified on https://twiggy-genie-five-pi.vercel.app: `PATCH /api/me` keeps allergens; budget enforced at `place_order` via `over_limit_reconfirm` (one `acknowledge` covers budget and Rs 2,000); structured `invalid_input` errors; address input ignored
+- [x] Verified live in MCP Inspector: `add_to_cart` qty 0 and 100 return structured `invalid_input`; fake confirmation id returns `confirmation_required`; `get_menu` R999 returns `not_found`; search "Spice House 7" returns an empty list with a hint
 
 ## Next up
-1. Deploy Day 4 guardrails and verify manually on local + live (REST + MCP Inspector)
-2. Then Genie UI/agent and eval work per `phases.md`
+1. Day 5: Genie chat UI and Groq agent (see `phases.md`)
 
 ## Open items
 - `GROQ_API_KEY`, `GROQ_MODEL`: needed for agent work; keep out of git
 - `npm install` reported 2 advisories (1 moderate, 1 high); not auto-fixed, revisit before submission
 
 ## Known issues
-- Day 4 guardrail changes are local only until the next deploy
 - `spice_level` has 0 values in the dataset, though the dataset README says 1 to 5
 - Intent 6 names "Spice House 7", which matches no restaurant exactly
 - Delivery address defaults to the city centre
