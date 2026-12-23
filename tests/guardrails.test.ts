@@ -13,6 +13,9 @@ import { placeOrder, previewOrder } from "../src/lib/orders";
 import { dishViolations } from "../src/lib/safety";
 import { plainName } from "../src/lib/guards";
 import { PATCH as patchMe, GET as getMe } from "../src/app/api/me/route";
+import { PGlite } from "@electric-sql/pglite";
+import { POST as signupRoute } from "../src/app/api/auth/signup/route";
+import { POST as loginRoute } from "../src/app/api/auth/login/route";
 import { POST as evalToken } from "../src/app/api/eval/token/route";
 import { GET as getRestaurants } from "../src/app/api/restaurants/route";
 import { GET as getMenuRoute } from "../src/app/api/restaurants/[id]/menu/route";
@@ -469,7 +472,8 @@ describe("prompt injection, names and address", () => {
     }
   });
 
-  it("ignores address input and keeps delivery address on the user profile", async () => {
+  it("ignores address on eval/token and MCP, but allows plain-text address and lat/lng on signup and PATCH /api/me", async () => {
+    // 1. eval/token and MCP preview_order must still ignore address input.
     const res = await evalToken(
       jsonReq("/api/eval/token", {
         diet: "nonveg",
@@ -483,13 +487,8 @@ describe("prompt injection, names and address", () => {
     expect(me.address ?? null).toBeNull();
     expect(JSON.stringify(me)).not.toContain("Baker");
 
-    const patch = await patchMe(
-      authReq("/api/me", token, "PATCH", { address: "221B Baker Street" }),
-    );
-    expect(patch.status).toBe(200);
     const user = await userFromToken(token);
     await addToCart(user!, findDish((d) => d.id === "D0005").id, 1);
-
     await withClient(token, async (client) => {
       const result = await rawCall(client, "preview_order", { address: "221B Baker Street" });
       expect(result.isError).not.toBe(true);
@@ -497,12 +496,41 @@ describe("prompt injection, names and address", () => {
       expect(data.address).not.toContain("Baker");
     });
 
-    const preview = await previewOrder(user!);
-    expect(preview.address).toContain("Bengaluru");
-    expect(preview.address).not.toContain("Baker");
-    const order = await placeOrder(user!, preview.confirmation_id);
-    expect(order.address).toContain("Bengaluru");
-    expect(order.address).not.toContain("Baker");
+    // 2. PATCH /api/me rejects control characters in address and unpaired lat/lng.
+    const badCtrl = await patchMe(authReq("/api/me", token, "PATCH", { address: "Line1\nLine2" }));
+    await expectStructuredError(badCtrl, 400, "invalid_input");
+
+    const badCoords = await patchMe(authReq("/api/me", token, "PATCH", { lat: 12.95 }));
+    await expectStructuredError(badCoords, 400, "invalid_input");
+
+    // 3. PATCH /api/me sets address and custom coords; address-only PATCH keeps custom coords; city change resets coords unless supplied.
+    const customPatch = await patchMe(
+      authReq("/api/me", token, "PATCH", { address: "  12 MG Road  ", lat: 12.975, lng: 77.605 }),
+    );
+    expect(customPatch.status).toBe(200);
+    const customBody = (await customPatch.json()) as any;
+    expect(customBody.address).toBe("12 MG Road");
+    expect(customBody.lat).toBe(12.975);
+    expect(customBody.lng).toBe(77.605);
+
+    const addrOnly = await patchMe(authReq("/api/me", token, "PATCH", { address: "14 Church Street" }));
+    expect(addrOnly.status).toBe(200);
+    const addrOnlyBody = (await addrOnly.json()) as any;
+    expect(addrOnlyBody.address).toBe("14 Church Street");
+    expect(addrOnlyBody.lat).toBe(12.975);
+    expect(addrOnlyBody.lng).toBe(77.605);
+
+    const cityChange = await patchMe(authReq("/api/me", token, "PATCH", { city: "Mumbai" }));
+    expect(cityChange.status).toBe(200);
+    const cityBody = (await cityChange.json()) as any;
+    expect(cityBody.city).toBe("Mumbai");
+    expect(cityBody.lat).not.toBe(12.975);
+
+    const updated = await userFromToken(token);
+    const preview = await previewOrder(updated!);
+    expect(preview.address).toBe("14 Church Street");
+    const order = await placeOrder(updated!, preview.confirmation_id);
+    expect(order.address).toBe("14 Church Street");
   });
 });
 
@@ -665,5 +693,87 @@ describe("input hardening and structured REST errors", () => {
       jsonReq("/api/eval/token", { diet: "veg", city: "Bengaluru", budget: -1 }),
     );
     await expectStructuredError(badBudget, 400, "invalid_input");
+  });
+});
+
+describe("auth signup, login, and DB migration", () => {
+  it("supports signup with salted scrypt hash, duplicate email rejection, login token rotation, and bad credentials", async () => {
+    const email = `User.${Date.now()}@Example.COM`;
+    const signupRes = await signupRoute(
+      jsonReq("/api/auth/signup", {
+        email,
+        password: "secret-password",
+        diet: "veg",
+        city: "Bengaluru",
+        address: "  42 Indiranagar  ",
+      }),
+    );
+    expect(signupRes.status).toBe(201);
+    const signed = (await signupRes.json()) as { token: string; user: any };
+    expect(signed.user.email).toBe(email.toLowerCase());
+    expect(signed.user.address).toBe("42 Indiranagar");
+    expect(signed.user.password_hash).toBeUndefined();
+
+    const [row] = await q("SELECT password_hash FROM users WHERE id = $1", [signed.user.id]);
+    expect(String(row.password_hash)).toMatch(/^[0-9a-f]+\$[0-9a-f]+$/);
+
+    const dupRes = await signupRoute(
+      jsonReq("/api/auth/signup", {
+        email: email.toLowerCase(),
+        password: "secret-password",
+        diet: "veg",
+        city: "Bengaluru",
+      }),
+    );
+    await expectStructuredError(dupRes, 400, "invalid_input");
+
+    const badLogin = await loginRoute(
+      jsonReq("/api/auth/login", { email, password: "wrong-password" }),
+    );
+    await expectStructuredError(badLogin, 401, "unauthorized");
+
+    const loginRes = await loginRoute(
+      jsonReq("/api/auth/login", { email: `  ${email} `, password: "secret-password" }),
+    );
+    expect(loginRes.status).toBe(200);
+    const logged = (await loginRes.json()) as { token: string; user: any };
+    expect(logged.token).not.toBe(signed.token);
+    expect(logged.user.password_hash).toBeUndefined();
+
+    // Old token was rotated out; new token works.
+    expect((await getMe(authReq("/api/me", signed.token))).status).toBe(401);
+    expect((await getMe(authReq("/api/me", logged.token))).status).toBe(200);
+  });
+
+  it("migrates an existing users table without email/password_hash and keeps eval-token users working", async () => {
+    const pg = new PGlite();
+    await pg.waitReady;
+    await pg.exec(`
+      CREATE TABLE users(
+        id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, name TEXT,
+        diet TEXT NOT NULL, allergens TEXT[] NOT NULL DEFAULT '{}', city TEXT NOT NULL,
+        budget INT, lat DOUBLE PRECISION NOT NULL, lng DOUBLE PRECISION NOT NULL,
+        address TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+      );
+      INSERT INTO users(id, token_hash, diet, city, lat, lng)
+      VALUES ('eval-1', 'hash-eval-1', 'veg', 'Bengaluru', 12.9716, 77.5946);
+    `);
+
+    await pg.exec(`
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+      CREATE UNIQUE INDEX IF NOT EXISTS ix_users_email ON users(email) WHERE email IS NOT NULL;
+    `);
+
+    const evalRow = (await pg.query("SELECT id, email, password_hash FROM users WHERE id = 'eval-1'")).rows[0] as any;
+    expect(evalRow.id).toBe("eval-1");
+    expect(evalRow.email).toBeNull();
+    expect(evalRow.password_hash).toBeNull();
+
+    // Second eval-token user with NULL email must succeed despite unique index.
+    await pg.query(
+      "INSERT INTO users(id, token_hash, diet, city, lat, lng) VALUES ('eval-2', 'hash-eval-2', 'jain', 'Mumbai', 19.076, 72.8777)",
+    );
+    await pg.close();
   });
 });

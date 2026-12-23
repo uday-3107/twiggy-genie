@@ -141,6 +141,64 @@ export async function addToCart(u: User, dishId: string, qty = 1): Promise<CartV
   return viewCart(u);
 }
 
+export async function updateCartItem(u: User, dishId: string, qty: number): Promise<CartView> {
+  if (typeof dishId !== "string" || !dishId.trim() || dishId.length > MAX_ID) {
+    fail("invalid_input", "Invalid dish id.", "Use a dish id from get_menu.");
+  }
+  if (!Number.isInteger(qty) || qty < 0 || qty > MAX_QTY) {
+    fail("invalid_input", `Quantity must be a whole number from 0 to ${MAX_QTY}.`, "Send a smaller quantity.");
+  }
+
+  // Allow removing an item even if the restaurant later closed or profile changed.
+  if (qty === 0) {
+    const removed = await q(
+      "DELETE FROM cart_items WHERE user_id = $1 AND dish_id = $2 RETURNING dish_id",
+      [u.id, dishId],
+    );
+    if (removed.length === 0) {
+      fail("not_found", `Dish ${dishId} is not in your cart.`, "Call view_cart to see the current items.");
+    }
+    return viewCart(u);
+  }
+
+  const [dish] = await q(
+    `SELECT d.*, r.is_open, r.name AS restaurant_name, r.id AS restaurant_id
+       FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
+      WHERE d.id = $1`,
+    [dishId],
+  );
+  if (!dish) fail("not_found", `Dish ${dishId} was not found.`, "Call get_menu to see real dish ids.");
+  if (!dish.is_open) fail("restaurant_closed", `${plainName(dish.restaurant_name)} is closed right now.`, "Choose an open restaurant.");
+
+  // Reuse the one safety module.
+  const violations = dishViolations(u, dish as any);
+  if (violations.some((v) => v.startsWith("contains allergen"))) {
+    fail("allergen_violation", `${plainName(dish.name)}: ${violations.join("; ")}.`, "Pick a dish without your allergens.");
+  }
+  if (violations.length > 0) {
+    fail("diet_violation", `${plainName(dish.name)}: ${violations.join("; ")}.`, "Pick a dish that fits your diet.");
+  }
+
+  // One restaurant per cart keeps delivery and ETA honest.
+  const [existing] = await q("SELECT restaurant_id FROM cart_items WHERE user_id = $1 LIMIT 1", [u.id]);
+  if (existing && existing.restaurant_id !== dish.restaurant_id) {
+    const [other] = await q("SELECT name FROM restaurants WHERE id = $1", [existing.restaurant_id]);
+    fail(
+      "wrong_state",
+      `Your cart already has items from ${plainName(other?.name ?? existing.restaurant_id)}.`,
+      "Clear the cart first, then add from the new restaurant.",
+    );
+  }
+
+  await q(
+    `INSERT INTO cart_items(user_id, dish_id, restaurant_id, qty)
+     VALUES($1, $2, $3, $4)
+     ON CONFLICT(user_id, dish_id) DO UPDATE SET qty = EXCLUDED.qty`,
+    [u.id, dishId, dish.restaurant_id, qty],
+  );
+  return viewCart(u);
+}
+
 export async function removeFromCart(u: User, dishId: string): Promise<CartView> {
   if (typeof dishId !== "string" || !dishId.trim() || dishId.length > MAX_ID) {
     fail("invalid_input", "Invalid dish id.", "Use a dish id from get_menu.");

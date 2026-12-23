@@ -3,8 +3,8 @@
 Working log. Update at the end of every work session: what is done, what is in progress, what is next.
 
 ## Current focus
-- **Phase:** Day 4 guardrail hardening complete, deployed and live-verified
-- **Next:** Day 5 — Genie chat UI and Groq agent
+- **Phase:** Day 5 built and tested locally (local only; live verification pending)
+- **Next:** Day 6 — evals (`scripts/eval.ts`)
 - **Working on:** nothing in progress
 - **Files in progress:** none
 
@@ -61,19 +61,31 @@ Working log. Update at the end of every work session: what is done, what is in p
 - [x] Deployed and live-verified on https://twiggy-genie-five-pi.vercel.app: `PATCH /api/me` keeps allergens; budget enforced at `place_order` via `over_limit_reconfirm` (one `acknowledge` covers budget and Rs 2,000); structured `invalid_input` errors; address input ignored
 - [x] Verified live in MCP Inspector: `add_to_cart` qty 0 and 100 return structured `invalid_input`; fake confirmation id returns `confirmation_required`; `get_menu` R999 returns `not_found`; search "Spice House 7" returns an empty list with a hint
 
+### Phase 3 (Day 5 — local only)
+- [x] Genie chat UI and agent (`src/app/api/chat/route.ts`, `src/lib/llm.ts`, `agent-loop.ts`, `agent-policy.ts`, `confirmation-gate.ts`, `mcp-client.ts`, `src/components/*`); acts only through `/mcp` with user bearer token
+- [x] Per-step Groq model fallback chain (`GROQ_MODELS=openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3.8-27b`): 429 cooldown from `retry-after`, `model_not_found`/404 10-minute cooldown, no tool replay
+- [x] Token control: compacted tool results (menus capped at 20, safe first, ranked by message match; compact search fields), history trimmed to 3 turns keeping order/confirmation ids (~1.4K–2.4K input tokens/step; ~12K total for one full local order)
+- [x] Chat-only code guards in `/api/chat`: `place_order` confirmation gate, `add_to_cart` dish-match/offer gate, duplicate add block per turn, deterministic tool-result summary if a later LLM step fails after a state change
+- [x] MCP 9th tool `update_cart_item` (`{dish_id, qty 0-99}`); `search_restaurants` dish-name matching (any non-stopword dish word, ranked) + `matching_dishes`; `"Spice House 7"` returns empty list with hint
+- [x] M1 auth & address: `POST /api/auth/login` (rotates token), `POST /api/auth/signup` (email + scrypt password), idempotent nullable `email`/`password_hash` DB migration (tested on existing table), plain-text `address` (max 200, no control chars, REST signup/`PATCH /api/me` only), paired optional `lat`/`lng`
+- [x] UI: Log in / Sign up toggle, per-item `Remove` and `Clear cart`, active order tracking
+- [x] 83 tests passing, `npx tsc --noEmit` clean, `npm run build` passes (local only)
+
 ## Next up
-1. Day 5: Genie chat UI and Groq agent (see `phases.md`)
+1. Day 6: Evals (`scripts/eval.ts`) and live verification
 
 ## Open items
-- `GROQ_API_KEY`, `GROQ_MODEL`: needed for agent work; keep out of git
+- `GROQ_API_KEY`, `GROQ_MODELS`: needed for agent work; keep out of git
 - `npm install` reported 2 advisories (1 moderate, 1 high); not auto-fixed, revisit before submission
 
 ## Known issues
+- Small fallback models sometimes pick wrong dish ids or describe errors loosely
+- Groq daily quota is the main constraint (`gpt-oss-120b` hits 100 RPD quickly)
+- Menus show at most 20 dishes to the model
+- Ambiguous `"make it N"` picks one item
 - `spice_level` has 0 values in the dataset, though the dataset README says 1 to 5
 - Intent 6 names "Spice House 7", which matches no restaurant exactly
-- Delivery address defaults to the city centre
 - Order insert happens after confirmation consume; a rare insert failure requires a new preview (single-use prevents double orders)
-- Genie UI and Groq agent not started
 
 ## Decisions
 See `DECISIONS.md`.

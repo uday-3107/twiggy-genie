@@ -103,6 +103,7 @@ const ALL_TOOLS = [
   "preview_order",
   "search_restaurants",
   "track_order",
+  "update_cart_item",
   "view_cart",
 ];
 
@@ -136,7 +137,7 @@ describe("MCP auth and transport", () => {
     expect(del.status).toBe(405);
   });
 
-  it("lists all 8 tools with input and output schemas", async () => {
+  it("lists all 9 tools with input and output schemas", async () => {
     const token = await mkUser();
     await withClient(token, async (client) => {
       const { tools } = await client.listTools();
@@ -145,6 +146,9 @@ describe("MCP auth and transport", () => {
         expect(tool.inputSchema).toBeTruthy();
         expect(tool.outputSchema).toBeTruthy();
       }
+      const updateTool = tools.find((t) => t.name === "update_cart_item");
+      expect(updateTool?.inputSchema?.properties).toHaveProperty("dish_id");
+      expect(updateTool?.inputSchema?.properties).toHaveProperty("qty");
     });
   });
 });
@@ -248,6 +252,84 @@ describe("MCP tools", () => {
     await withClient(tokenB, async (client) => {
       expect(await errorCode(client, "track_order", { order_id: orderId })).toBe("not_found");
       expect(await errorCode(client, "cancel_order", { order_id: orderId })).toBe("not_found");
+    });
+  });
+
+  it("search_restaurants works with no query, restaurant-name query, and dish-name query", async () => {
+    const token = await mkUser("nonveg");
+    const [sample] = await q(
+      "SELECT d.name AS dish_name, d.restaurant_id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id WHERE r.city = 'Bengaluru' LIMIT 1",
+    );
+    expect(sample).toBeTruthy();
+
+    await withClient(token, async (client) => {
+      const noQuery = await call(client, "search_restaurants", {});
+      expect(noQuery.restaurants.length).toBeGreaterThan(0);
+
+      const byRest = await call(client, "search_restaurants", { query: "Chaat Hub 1" });
+      expect(byRest.restaurants.some((r: any) => r.name.includes("Chaat Hub 1"))).toBe(true);
+
+      const byDish = await call(client, "search_restaurants", { query: sample.dish_name });
+      expect(byDish.restaurants.length).toBeGreaterThan(0);
+      const matchRest = byDish.restaurants.find((r: any) => r.id === sample.restaurant_id) ?? byDish.restaurants[0];
+      expect(Array.isArray(matchRest.matching_dishes)).toBe(true);
+      expect(matchRest.matching_dishes.length).toBeLessThanOrEqual(5);
+      expect(matchRest.matching_dishes.some((d: any) => d.name === sample.dish_name)).toBe(true);
+
+      const idliVada = await call(client, "search_restaurants", { query: "idli vada" });
+      expect(idliVada.restaurants.length).toBeGreaterThan(0);
+      expect(
+        idliVada.restaurants.some((r: any) =>
+          (r.matching_dishes ?? []).some((d: any) => /idli|vada/i.test(d.name)),
+        ),
+      ).toBe(true);
+
+      const dosa = await call(client, "search_restaurants", { query: "dosa" });
+      expect(dosa.restaurants.length).toBeGreaterThan(0);
+      expect(
+        dosa.restaurants.some((r: any) =>
+          (r.matching_dishes ?? []).some((d: any) => /dosa/i.test(d.name)),
+        ),
+      ).toBe(true);
+
+      const missing = await call(client, "search_restaurants", { query: "Spice House 7" });
+      expect(missing.restaurants).toEqual([]);
+      expect(missing.hint).toBeTruthy();
+    });
+  });
+
+  it("update_cart_item sets quantity, removes at 0, enforces allergen/closed rules, and invalidates preview", async () => {
+    const token = await mkUser("veg", ["peanut"]);
+    const [peanutDish] = await q(
+      "SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id WHERE r.is_open = true AND 'peanut' = ANY(d.allergens) LIMIT 1",
+    );
+    const [closedDish] = await q(
+      "SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id WHERE r.is_open = false LIMIT 1",
+    );
+    expect(peanutDish).toBeTruthy();
+    expect(closedDish).toBeTruthy();
+
+    await withClient(token, async (client) => {
+      const dish = await addSafeDish(client);
+      const preview = await call(client, "preview_order");
+
+      const updated = await call(client, "update_cart_item", { dish_id: dish.id, qty: 3 });
+      expect(updated.items[0].qty).toBe(3);
+
+      // Cart change invalidates the previous preview confirmation.
+      expect(await errorCode(client, "place_order", { confirmation_id: preview.confirmation_id })).toBe(
+        "confirmation_required",
+      );
+
+      expect(await errorCode(client, "update_cart_item", { dish_id: peanutDish.id, qty: 1 })).toBe(
+        "allergen_violation",
+      );
+      expect(await errorCode(client, "update_cart_item", { dish_id: closedDish.id, qty: 1 })).toBe(
+        "restaurant_closed",
+      );
+
+      const removed = await call(client, "update_cart_item", { dish_id: dish.id, qty: 0 });
+      expect(removed.items).toEqual([]);
     });
   });
 });

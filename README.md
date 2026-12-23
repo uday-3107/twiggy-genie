@@ -2,21 +2,21 @@
 
 Order food from any AI assistant over MCP. A food-ordering backend (restaurants, menus, carts, orders), an authenticated MCP server that exposes it as tools, and a chat app (Genie) that uses those tools. Allergen, diet and spend rules are enforced in code, so a misbehaving model or a prompt-injected restaurant description cannot break them.
 
-**Status:** Days 1 to 4 done and live. Sections marked *coming* are not built yet. See `phases.md`.
+**Status:** Days 1 to 5 built; Day 6 evals pending. Day 5 and M1 auth/address changes are verified local only; live URL is on Day 4. See `phases.md`.
 
 **Live demo:** https://twiggy-genie-five-pi.vercel.app/
 
 ## Features
-- Create a user with a profile (diet, allergens, city, budget) and get a bearer token.
-- Search restaurants by city, cuisine, rating, price, open status and ETA. Results show only places with at least one dish safe for you.
+- Sign up with email and password (salted scrypt hash), log in (rotates bearer token), or create a fresh test user via `/api/eval/token`.
+- Search restaurants by city, cuisine, rating, price, open status, ETA, or dish name (multi-word dish matching, ranked, with `matching_dishes`). Results show only places with at least one dish safe for you.
 - Menus mark each dish as safe or not for your profile, with the reason.
-- Cart: add, view, remove, clear. One restaurant per cart, closed restaurants and unsafe dishes are blocked.
+- Cart: add, update quantity (`update_cart_item`), view, remove, clear. One restaurant per cart, closed restaurants and unsafe dishes are blocked.
 - Order preview returns a server-side confirmation id (10-minute TTL, single use, bound to the cart). It flags `over_budget` and `requires_extra_confirmation` above ₹2,000.
 - Place, track and cancel. Cancel is allowed only before `PREPARING`. Placing above the user's budget or ₹2,000 needs one explicit `acknowledge: true`; both are re-checked in code against the fresh cart and profile.
 - Status simulator derives `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` from `placed_at`; no worker.
-- MCP server at `/mcp`: stateless Streamable HTTP, JSON responses, bearer auth, 8 zod-typed tools. Every tool calls the same services and guardrails as the REST API, and schema validation failures return the same structured JSON errors.
-- Profile `PATCH` preserves omitted fields, including allergens, and rejects unknown allergens.
-- *Coming:* Genie chat with streaming, visible tool calls and a live cart panel.
+- MCP server at `/mcp`: stateless Streamable HTTP, JSON responses, bearer auth, 9 zod-typed tools. Every tool calls the same services and guardrails as the REST API, and schema validation failures return the same structured JSON errors.
+- Profile `PATCH` preserves omitted fields (including allergens), rejects unknown allergens, and supports plain-text `address` (max 200, no control chars) and paired `lat`/`lng` via REST only.
+- Genie chat UI & agent (local only): streaming `/api/chat`, per-step Groq model fallback (`GROQ_MODELS`), chat-only `place_order`/`add_to_cart`/duplicate guards, login/signup toggle, per-item `Remove` and `Clear cart`, and active order tracking.
 
 ## Tech stack
 | Tech | Role |
@@ -25,7 +25,7 @@ Order food from any AI assistant over MCP. A food-ordering backend (restaurants,
 | Postgres (Neon in prod, PGlite locally) | Data store; same SQL in both |
 | zod | Validates every request and tool input |
 | MCP TypeScript SDK 1.32.3 | Stateless Streamable HTTP MCP server |
-| Vercel AI SDK + Groq *(coming)* | Streaming agent with tool calling |
+| Vercel AI SDK + Groq | Streaming agent with per-step model fallback (`GROQ_MODELS`) |
 | vitest | Tests |
 
 ## Architecture
@@ -39,7 +39,7 @@ flowchart TB
 
   subgraph app["Next.js app (Vercel)"]
     agent["Agent route /api/chat<br/>Vercel AI SDK + Groq LLM"]
-    mcp["MCP server /mcp<br/>Streamable HTTP · bearer token<br/>8 typed tools (zod)"]
+    mcp["MCP server /mcp<br/>Streamable HTTP · bearer token<br/>9 typed tools (zod)"]
     rest["REST API /api<br/>eval/token · me · restaurants · cart · orders"]
     guards["Guardrails (code, not prompt)<br/>allergen · diet · budget · ₹2,000 re-confirm<br/>confirmation id · injection sanitising"]
     svc["Commerce service<br/>search · menu · cart · orders · status simulator"]
@@ -73,13 +73,15 @@ The agent can only act through MCP tools, so it gets the same guardrails as any 
 ## Project structure
 ```
 data/        Provided dataset (restaurants, dishes, intents)
-src/lib/     db (schema + seed), auth (tokens), geo (ETA), safety (diet/allergen rules),
+src/lib/     db (schema + seed), auth (tokens, scrypt login/signup), geo (ETA), safety (diet/allergen rules),
              guards (untrusted name sanitising + input limits), commerce (search, menu), cart,
-             orders, simulator, errors (structured errors), http, mcp/schemas, mcp/server
-src/app/     api/ REST routes: eval/token, auth/signup, me, restaurants, restaurants/:id/menu,
-             cart, cart/:dishId, orders, orders/preview, orders/:id, orders/:id/cancel;
-             mcp/route.ts (bearer auth, stateless JSON transport)
-tests/       vitest tests: safety/ETA, cart, orders, simulator, MCP, guardrails
+             orders, simulator, errors (structured errors), http, llm, agent-loop, agent-policy,
+             confirmation-gate, mcp-client, mcp/schemas, mcp/server
+src/app/     api/ REST routes: eval/token, auth/signup, auth/login, me, restaurants,
+             restaurants/:id/menu, cart, cart/:dishId, orders, orders/preview, orders/:id,
+             orders/:id/cancel, chat; mcp/route.ts (bearer auth, stateless JSON transport)
+src/components/ GenieApp, Onboarding, ChatPanel, SidePanel
+tests/       vitest tests: safety/ETA, cart, orders, simulator, MCP, guardrails, agent
 scripts/     seed.ts (eval.ts coming)
 ```
 
@@ -99,16 +101,27 @@ Environment variables (all optional locally):
 |---|---|
 | `DATABASE_URL` | Postgres connection string. If unset, a local PGlite DB is used |
 | `PGLITE_DIR` | PGlite folder, or `memory` for a throwaway DB |
-| `GROQ_API_KEY`, `GROQ_MODEL` | Agent LLM *(coming)* |
+| `GROQ_API_KEY` | Groq API key for `/api/chat` |
+| `GROQ_MODELS` | Comma-separated fallback chain (default `openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3.8-27b`) |
 
-## Usage: get a test token
+## Usage: get a test token, sign up, or log in
 ```
 curl -s -X POST localhost:3000/api/eval/token \
   -H "content-type: application/json" \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 # {"token":"tw_..."}
 ```
-Each call creates a fresh user with that profile. Use the token as `Authorization: Bearer <token>` on REST routes and `/mcp`.
+Signup and login (local only):
+```
+curl -s -X POST localhost:3000/api/auth/signup \
+  -H "content-type: application/json" \
+  -d '{"email":"user@example.com","password":"password123","diet":"veg","city":"Bengaluru","address":"12 MG Road"}'
+
+curl -s -X POST localhost:3000/api/auth/login \
+  -H "content-type: application/json" \
+  -d '{"email":"user@example.com","password":"password123"}'
+```
+Each `/api/eval/token` call creates a fresh user with that profile. Use the token as `Authorization: Bearer <token>` on REST routes and `/mcp`.
 Diets: `veg`, `jain`, `eggetarian`, `nonveg`. Cities: Bengaluru, Mumbai, Delhi, Hyderabad, Chennai, Pune.
 
 ## Screenshots / demo
@@ -120,8 +133,9 @@ All routes except the two token routes need `Authorization: Bearer <token>`. Err
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/api/eval/token` | Fresh user from a profile, returns `{token}` |
-| POST | `/api/auth/signup` | Same, returns `{token, user}` |
-| GET / PATCH | `/api/me` | Read / update profile; omitted fields are preserved |
+| POST | `/api/auth/signup` | Email + password (min 8) + profile + optional `address`/`lat`/`lng`, returns `{token, user}` |
+| POST | `/api/auth/login` | Email + password, rotates token, returns `{token, user}` |
+| GET / PATCH | `/api/me` | Read / update profile (including `address` and paired `lat`/`lng`); omitted fields are preserved |
 | GET | `/api/restaurants` | Query: `city`, `cuisine`, `q`, `max_price_band`, `min_rating`, `max_eta`, `open_only`, `safe_only` (default true), `limit` |
 | GET | `/api/restaurants/:id/menu` | Query: `max_price`, `spice_min`, `q`, `safe_only` |
 | GET / POST / DELETE | `/api/cart` | View / add `{dish_id, qty?}` (qty 1–99) / clear |
@@ -137,9 +151,10 @@ All routes except the two token routes need `Authorization: Bearer <token>`. Err
 
 | Tool | Purpose |
 |---|---|
-| `search_restaurants` | Search restaurants; unknown names return an empty list plus a hint |
+| `search_restaurants` | Search restaurants by name/cuisine or dish words; unknown names return an empty list plus a hint |
 | `get_menu` | Menu with prices, ETA and safe/unsafe flags |
 | `add_to_cart` | Add a dish; allergens, diet breaks, closed restaurants and restaurant mixing are rejected |
+| `update_cart_item` | Set absolute quantity (`qty` 0–99; `0` removes); same safety/closed/one-restaurant checks for `qty > 0` |
 | `view_cart` | Current cart, total and ETA |
 | `preview_order` | Validate the cart and issue a single-use confirmation id; flags budget and ₹2,000 |
 | `place_order` | Place with a confirmation id; explicit user yes, `acknowledge` above budget or ₹2,000 |
@@ -158,7 +173,7 @@ Every tool declares zod `inputSchema` and `outputSchema`, with length and quanti
      | sed -E 's/.*"token":"([^"]+)".*/\1/')
    ```
 3. Run `npx @modelcontextprotocol/inspector`. In the UI choose transport **Streamable HTTP**, URL `http://localhost:3000/mcp`, and add header `Authorization: Bearer <token>`.
-4. Connect, list tools (expect 8), then call `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
+4. Connect, list tools (expect 9), then call `search_restaurants`, `get_menu`, `add_to_cart`, `update_cart_item`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
 
 For the deployed app, use `https://twiggy-genie-five-pi.vercel.app/mcp` (verified live in MCP Inspector).
 
@@ -182,14 +197,18 @@ More in `DECISIONS.md`.
 
 ## Testing
 ```
-npm test          # 52 tests: safety/ETA, cart, orders, simulator, MCP, Day 4 guardrails
+npm test          # 83 tests: safety/ETA, cart, orders, simulator, MCP, guardrails, agent (local only)
 npx tsc --noEmit  # type check
+npm run build     # production build (local only)
 ```
-Agent and eval tests: *coming*.
+Eval script (`scripts/eval.ts`): *coming on Day 6*.
 
-## Limitations and next steps
-- Genie UI and Groq agent are not built yet.
+## Limitations
+- Small fallback models sometimes pick wrong dish ids or describe errors loosely.
+- Groq free-tier daily quota is the main constraint (`gpt-oss-120b` hits 100 RPD quickly).
+- Menus show at most 20 dishes to the model at once.
+- Ambiguous `"make it N"` picks one item.
+- Day 5 and M1 auth/address changes are verified local only; live URL is still on Day 4.
 - The confirmation is consumed just before the order row is inserted; if that insert fails, the user must preview again. No double orders are possible (see `DECISIONS.md`).
 - Dataset quirks: `spice_level` includes 0 (README says 1 to 5); sample intent 6 names "Spice House 7", which matches no restaurant exactly.
 - Distance uses straight-line km at a fixed speed, not real routing.
-- Free-tier LLM limits may slow evals; the script will throttle and retry.

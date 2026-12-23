@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS users(
   id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, name TEXT,
   diet TEXT NOT NULL, allergens TEXT[] NOT NULL DEFAULT '{}', city TEXT NOT NULL,
   budget INT, lat DOUBLE PRECISION NOT NULL, lng DOUBLE PRECISION NOT NULL,
-  address TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+  address TEXT, email TEXT, password_hash TEXT, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS restaurants(
   id TEXT PRIMARY KEY, name TEXT NOT NULL, city TEXT NOT NULL, cuisine TEXT NOT NULL,
   description TEXT, lat DOUBLE PRECISION, lng DOUBLE PRECISION, rating REAL,
@@ -33,6 +33,9 @@ CREATE TABLE IF NOT EXISTS order_items(
 CREATE TABLE IF NOT EXISTS confirmations(
   id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), cart_hash TEXT NOT NULL,
   total INT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, used_at TIMESTAMPTZ);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS ix_users_email ON users(email) WHERE email IS NOT NULL;
 `;
 
 const G = globalThis as unknown as { __twiggyDb?: Promise<Db> };

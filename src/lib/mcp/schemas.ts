@@ -17,7 +17,7 @@ export const SearchIn = z.object({
 });
 
 export const MenuIn = z.object({
-  restaurant_id: Id,
+  restaurant_id: Id.describe('Restaurant id from search_restaurants, e.g. "R001"'),
   max_price: z.number().int().positive().max(1_000_000).optional(),
   spice_min: z.number().int().min(0).max(5).optional(),
   query: Query.optional(),
@@ -27,6 +27,11 @@ export const MenuIn = z.object({
 export const AddIn = z.object({
   dish_id: Id,
   qty: z.number().int().min(1).max(99).default(1),
+});
+
+export const UpdateCartIn = z.object({
+  dish_id: Id,
+  qty: z.number().int().min(0).max(99).describe("Absolute quantity. 0 removes the item."),
 });
 
 export const EmptyIn = z.object({});
@@ -49,6 +54,14 @@ const RestaurantCard = z.object({
   distance_km: z.number(),
   eta_minutes: z.number(),
   safe_dishes_for_you: z.number(),
+  matching_dishes: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      price: z.number(),
+      safe_for_you: z.boolean(),
+    }),
+  ).optional(),
 });
 
 const MenuRestaurant = z.object({

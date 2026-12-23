@@ -10,8 +10,10 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@ai-sdk/groq": "4.0.101",
     "@electric-sql/pglite": "^0.6.3",
     "@modelcontextprotocol/sdk": "1.32.3",
+    "ai": "7.1.18",
     "next": "^15.5.31",
     "pg": "^8.23.1",
     "react": "^19.3.1",

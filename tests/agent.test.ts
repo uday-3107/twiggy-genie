@@ -1,0 +1,718 @@
+import { describe, expect, it } from "vitest";
+import { runAgentLoop } from "../src/lib/agent-loop";
+import {
+  ModelBusyError,
+  NoFallbackError,
+  classifyModelError,
+  parseModels,
+  parseRetryAfterMs,
+  resetModelCooldowns,
+  runWithFallback,
+} from "../src/lib/llm";
+import {
+  addToCartKey,
+  compactToolResult,
+  formatStateToolSummary,
+  previousAssistantWasInterrupted,
+  SYSTEM_PROMPT,
+  trimHistory,
+} from "../src/lib/agent-policy";
+import {
+  gateAddToCart,
+  gatePlaceOrder,
+  inspectConversation,
+  isExplicitAffirmative,
+} from "../src/lib/confirmation-gate";
+import { MODEL_UNAVAILABLE_COOLDOWN_MS } from "../src/lib/llm";
+import type { ChatMessage } from "../src/lib/chat-types";
+
+type GateMessages = Parameters<typeof gatePlaceOrder>[0]["messages"];
+
+function previewMessage(result: Record<string, unknown> = {}, isError = false): Record<string, unknown> {
+  return {
+    id: "preview-1",
+    name: "preview_order",
+    args: {},
+    result: {
+      confirmation_id: "cf_1",
+      expires_at: "2099-01-01T00:00:00.000Z",
+      restaurant: { id: "R1", name: "Chaat Hub" },
+      items: [],
+      total: 200,
+      eta_minutes: 20,
+      address: "Bengaluru city centre",
+      requires_extra_confirmation: false,
+      over_budget: false,
+      ...result,
+    },
+    status: isError ? "error" : "done",
+    isError,
+  };
+}
+
+function conversation(
+  before: string,
+  lastUser: string,
+  preview: Record<string, unknown> = {},
+): GateMessages {
+  return [
+    { role: "user", content: before },
+    { role: "assistant", content: "Here is your order preview.", toolCalls: [previewMessage(preview)] },
+    { role: "user", content: lastUser },
+  ];
+}
+
+describe("model fallback chain", () => {
+  it("parses a deduplicated ordered chain and falls back to defaults", () => {
+    expect(parseModels(" a , b, a ,, c ")).toEqual(["a", "b", "c"]);
+    expect(parseModels("")).toEqual([
+      "openai/gpt-oss-120b",
+      "openai/gpt-oss-20b",
+      "qwen/qwen3.8-27b",
+    ]);
+    expect(parseModels("   ").length).toBe(3);
+  });
+
+  it("parses retry-after seconds and HTTP dates, rejecting bad values", () => {
+    expect(parseRetryAfterMs("5", 1000)).toBe(5000);
+    expect(parseRetryAfterMs("0", 1000)).toBeUndefined();
+    expect(parseRetryAfterMs("bad", 1000)).toBeUndefined();
+    const now = Date.parse("2026-01-01T00:00:00.000Z");
+    expect(parseRetryAfterMs("Thu, 01 Jan 2026 00:00:10 GMT", now)).toBe(10000);
+  });
+
+  it("classifies 429 and model-not-found errors", () => {
+    expect(classifyModelError({ statusCode: 429, responseHeaders: { "Retry-After": "12" } })).toEqual({
+      kind: "rate_limit",
+      retryAfterMs: 12000,
+    });
+    expect(classifyModelError({ statusCode: 429 })).toEqual({
+      kind: "rate_limit",
+      retryAfterMs: 60000,
+    });
+    expect(classifyModelError({ statusCode: 404, message: "not found" })).toEqual({
+      kind: "model_unavailable",
+    });
+    expect(
+      classifyModelError({
+        statusCode: 400,
+        responseBody: { error: { message: "The model `x` has been decommissioned" } },
+      }),
+    ).toEqual({ kind: "model_unavailable" });
+    expect(classifyModelError({ statusCode: 401, message: "Invalid API key" })).toBeNull();
+    expect(classifyModelError(new Error("random failure"))).toBeNull();
+  });
+
+  it("tries the next model on 429, records cooldown, and reports requests", async () => {
+    resetModelCooldowns();
+    const cooldowns = new Map<string, number>();
+    const attempts: string[] = [];
+    let now = 10_000;
+    const result = await runWithFallback({
+      models: ["model-a", "model-b"],
+      cooldowns,
+      now: () => now,
+      attempt: async (model) => {
+        attempts.push(model);
+        if (model === "model-a") {
+          throw { statusCode: 429, responseHeaders: { "retry-after": "5" } };
+        }
+        return "answer";
+      },
+    });
+
+    expect(result).toEqual({ model: "model-b", value: "answer", requests: 2 });
+    expect(attempts).toEqual(["model-a", "model-b"]);
+    expect(cooldowns.get("model-a")).toBe(15_000);
+
+    now = 12_000;
+    const second = await runWithFallback({
+      models: ["model-a", "model-b"],
+      cooldowns,
+      now: () => now,
+      attempt: async (model) => {
+        attempts.push(model);
+        return "second";
+      },
+    });
+    expect(second).toEqual({ model: "model-b", value: "second", requests: 1 });
+    expect(attempts).toEqual(["model-a", "model-b", "model-b"]);
+  });
+
+  it("falls back on model unavailable and throws busy when all models fail", async () => {
+    const cooldowns = new Map<string, number>();
+    const attempts: string[] = [];
+    await expect(
+      runWithFallback({
+        models: ["missing", "limited"],
+        cooldowns,
+        now: () => 50_000,
+        attempt: async (model) => {
+          attempts.push(model);
+          if (model === "missing") throw { statusCode: 404 };
+          throw { statusCode: 429 };
+        },
+      }),
+    ).rejects.toBeInstanceOf(ModelBusyError);
+    expect(attempts).toEqual(["missing", "limited"]);
+    expect(cooldowns.get("limited")).toBe(110_000);
+  });
+
+  it("does not hide non-fallback errors or retry after output starts", async () => {
+    const cooldowns = new Map<string, number>();
+    await expect(
+      runWithFallback({
+        models: ["a", "b"],
+        cooldowns,
+        attempt: async () => {
+          throw { statusCode: 401, message: "bad key" };
+        },
+      }),
+    ).rejects.toMatchObject({ statusCode: 401 });
+
+    await expect(
+      runWithFallback({
+        models: ["a", "b"],
+        cooldowns,
+        attempt: async () => {
+          throw new NoFallbackError(new Error("mid-stream"));
+        },
+      }),
+    ).rejects.toThrow("mid-stream");
+  });
+
+  it("waits and retries briefly when no model is free", async () => {
+    resetModelCooldowns();
+    let now = 10_000;
+    const waits: number[] = [];
+    let attempts = 0;
+    const result = await runWithFallback({
+      models: ["model-a"],
+      cooldowns: new Map(),
+      now: () => now,
+      wait: async (ms) => {
+        waits.push(ms);
+        now += ms;
+      },
+      attempt: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw { statusCode: 429, responseHeaders: { "retry-after": "5" } };
+        }
+        return "answer";
+      },
+    });
+
+    expect(result).toEqual({ model: "model-a", value: "answer", requests: 2 });
+    expect(waits).toEqual([5000]);
+  });
+
+  it("retries only the failed step on the next model without replaying tools", async () => {
+    resetModelCooldowns();
+    const seen: Array<{ model: string; step: number; messageCount: number }> = [];
+    let toolRuns = 0;
+    const result = await runAgentLoop({
+      initialMessages: [{ role: "user", content: "find dinner" }],
+      models: ["model-a", "model-b"],
+      maxSteps: 3,
+      cooldowns: new Map(),
+      now: () => 10_000,
+      wait: async () => {},
+      runStep: async ({ model, messages, step }) => {
+        seen.push({ model, step, messageCount: messages.length });
+        if (step === 0) {
+          toolRuns += 1;
+          return {
+            responseMessages: [
+              { role: "assistant", content: "Searched." },
+              { role: "assistant", content: "Tool result available." },
+            ],
+            usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+            hasToolCalls: true,
+          };
+        }
+        if (model === "model-a") {
+          throw { statusCode: 429, responseHeaders: { "retry-after": "5" } };
+        }
+        expect(messages).toHaveLength(3);
+        expect(messages[2]).toEqual({ role: "assistant", content: "Tool result available." });
+        return {
+          responseMessages: [{ role: "assistant", content: "Final answer." }],
+          usage: { input_tokens: 50, output_tokens: 10, total_tokens: 60 },
+          hasToolCalls: false,
+        };
+      },
+    });
+
+    expect(toolRuns).toBe(1);
+    expect(seen).toEqual([
+      { model: "model-a", step: 0, messageCount: 1 },
+      { model: "model-a", step: 1, messageCount: 3 },
+      { model: "model-b", step: 1, messageCount: 3 },
+    ]);
+    expect(result).toMatchObject({
+      model: "model-b",
+      requests: 3,
+      usage: { input_tokens: 150, output_tokens: 30, total_tokens: 180 },
+    });
+    expect(result.steps.map((step) => ({ step: step.step, model: step.model, requests: step.requests }))).toEqual([
+      { step: 1, model: "model-a", requests: 1 },
+      { step: 2, model: "model-b", requests: 2 },
+    ]);
+  });
+});
+
+describe("confirmation gate", () => {
+  it("recognises explicit English but not negated statements", () => {
+    expect(isExplicitAffirmative("Yes, place it")).toBe(true);
+    expect(isExplicitAffirmative("ok go ahead")).toBe(true);
+    expect(isExplicitAffirmative("No, don't place it")).toBe(false);
+    expect(isExplicitAffirmative("yes, but wait")).toBe(false);
+    expect(isExplicitAffirmative("maybe later")).toBe(false);
+    expect(isExplicitAffirmative("")).toBe(false);
+  });
+
+  it("blocks place_order without a preview even when the user says yes", () => {
+    const gate = gatePlaceOrder({
+      messages: [{ role: "user", content: "yes, place it" }],
+      latestUserMessage: "yes, place it",
+    });
+    expect(gate.allow).toBe(false);
+    if (!gate.allow) {
+      expect(gate.code).toBe("confirmation_required");
+      expect(gate.hint).toMatch(/preview_order/i);
+    }
+  });
+
+  it("blocks place_order with a preview when the user has not said yes", () => {
+    const gate = gatePlaceOrder({
+      messages: conversation("Paneer roll please", "show me the summary"),
+      latestUserMessage: "show me the summary",
+    });
+    expect(gate.allow).toBe(false);
+    if (!gate.allow) expect(gate.code).toBe("confirmation_required");
+  });
+
+  it("allows place_order only with an unused preview followed by explicit yes", () => {
+    const messages = conversation("Paneer roll please", "Yes, place it");
+    expect(inspectConversation(messages).pending?.id).toBe("cf_1");
+    expect(
+      gatePlaceOrder({ messages, latestUserMessage: "Yes, place it" }).allow,
+    ).toBe(true);
+  });
+
+  it("rejects a mismatched confirmation id and expired previews", () => {
+    const messages = conversation("Paneer roll please", "yes");
+    const mismatch = gatePlaceOrder({
+      messages,
+      latestUserMessage: "yes",
+      confirmationId: "cf_other",
+    });
+    expect(mismatch.allow).toBe(false);
+
+    const expiredMessages = conversation("Paneer roll please", "yes", {
+      expires_at: "2020-01-01T00:00:00.000Z",
+    });
+    const expired = gatePlaceOrder({
+      messages: expiredMessages,
+      latestUserMessage: "yes",
+      now: new Date("2026-01-01T00:00:00.000Z"),
+    });
+    expect(expired.allow).toBe(false);
+    if (!expired.allow) expect(expired.code).toBe("confirmation_expired");
+  });
+
+  it("rejects a preview that was already used by a successful order", () => {
+    const messages: GateMessages = [
+      { role: "user", content: "Paneer roll please" },
+      {
+        role: "assistant",
+        content: "Preview and order placed.",
+        toolCalls: [
+          previewMessage(),
+          {
+            id: "place-1",
+            name: "place_order",
+            args: { confirmation_id: "cf_1" },
+            result: { order_id: "O1", status: "PLACED" },
+            status: "done",
+            isError: false,
+          },
+        ],
+      },
+      { role: "user", content: "yes" },
+    ];
+    const gate = gatePlaceOrder({ messages, latestUserMessage: "yes" });
+    expect(gate.allow).toBe(false);
+  });
+
+  it("requires a separate second confirmation above budget or Rs 2,000", () => {
+    const over = { requires_extra_confirmation: true, over_budget: false, total: 2500 };
+    const firstYes = conversation("Paneer roll please", "yes", over);
+    const firstGate = gatePlaceOrder({
+      messages: firstYes,
+      latestUserMessage: "yes",
+      acknowledge: true,
+    });
+    expect(firstGate.allow).toBe(false);
+    if (!firstGate.allow) expect(firstGate.code).toBe("over_limit_reconfirm");
+
+    const secondYes = conversation("Paneer roll please", "yes", over);
+    secondYes.push(
+      { role: "assistant", content: "That is above Rs 2,000. Do you still want to proceed?" },
+      { role: "user", content: "yes, place it" },
+    );
+    expect(
+      gatePlaceOrder({
+        messages: secondYes,
+        latestUserMessage: "yes, place it",
+        acknowledge: true,
+      }).allow,
+    ).toBe(true);
+  });
+
+  it("clears a pending preview when the user cancels, even if they say yes later", () => {
+    const messages: GateMessages = [
+      { role: "user", content: "Paneer roll please" },
+      { role: "assistant", content: "Preview", toolCalls: [previewMessage()] },
+      { role: "user", content: "Cancel this order. Do not place it." },
+      { role: "assistant", content: "Cancelled." },
+      { role: "user", content: "yes" },
+    ];
+    expect(inspectConversation(messages).pending).toBeNull();
+    expect(gatePlaceOrder({ messages, latestUserMessage: "yes" }).allow).toBe(false);
+  });
+});
+
+describe("low-token policy helpers", () => {
+  it("keeps the system prompt under 300 words", () => {
+    const words = SYSTEM_PROMPT.trim().split(/\s+/).length;
+    expect(words).toBeLessThan(300);
+    expect(SYSTEM_PROMPT).toContain("R001");
+    expect(SYSTEM_PROMPT).toContain("Never state or enforce limits");
+    expect(SYSTEM_PROMPT).not.toContain("Offer at most 2 choices");
+  });
+
+  it("trims history to the last three user turns in order", () => {
+    const messages: ChatMessage[] = [];
+    for (let i = 1; i <= 5; i++) {
+      messages.push({ role: "user", content: `u${i}` });
+      messages.push({ role: "assistant", content: `a${i}` });
+    }
+    const trimmed = trimHistory(messages);
+    expect(trimmed.map((m) => `${m.role}:${m.content}`)).toEqual([
+      "user:u3",
+      "assistant:a3",
+      "user:u4",
+      "assistant:a4",
+      "user:u5",
+      "assistant:a5",
+    ]);
+    expect(trimmed.some((m) => "toolCalls" in m)).toBe(false);
+    expect(trimHistory([])).toEqual([]);
+  });
+
+  it("replaces old tool results with one-line summaries", () => {
+    const messages: ChatMessage[] = [
+      { role: "user", content: "find dinner" },
+      {
+        role: "assistant",
+        content: "Here are options.",
+        toolCalls: [
+          {
+            id: "call-1",
+            name: "search_restaurants",
+            args: { query: "dinner" },
+            result: {
+              restaurants: [
+                { id: "R001", name: "Chaat Hub", internal_only: "secret" },
+                { id: "R002", name: "Dosa Point", internal_only: "secret" },
+              ],
+            },
+            status: "done",
+            isError: false,
+          },
+        ],
+      },
+      { role: "user", content: "show menu" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          {
+            id: "call-2",
+            name: "get_menu",
+            args: { restaurant_id: "R001" },
+            result: {
+              dishes: [{ id: "D1", name: "Chaat", allergens: ["dairy"] }],
+            },
+            status: "done",
+            isError: false,
+          },
+        ],
+      },
+    ];
+    const trimmed = trimHistory(messages);
+    expect(trimmed[1].content).toContain("Tools: search_restaurants -> 2 results");
+    expect(trimmed[3].content).toBe("Tools: get_menu -> 1 dish");
+    expect(trimmed.map((m) => m.content).join(" ")).not.toContain("secret");
+    expect(trimmed.map((m) => m.content).join(" ")).not.toContain("allergens");
+  });
+
+  it("keeps the newest user message and drops empty messages", () => {
+    const trimmed = trimHistory([
+      { role: "user", content: "old" },
+      { role: "assistant", content: "" },
+      { role: "user", content: "new" },
+      { role: "assistant", content: "reply" },
+    ]);
+    expect(trimmed).toEqual([
+      { role: "user", content: "old" },
+      { role: "user", content: "new" },
+      { role: "assistant", content: "reply" },
+    ]);
+  });
+
+  it("detects an interrupted previous assistant turn for the next request", () => {
+    expect(
+      previousAssistantWasInterrupted([
+        { role: "user", content: "add it" },
+        { role: "assistant", content: "", interrupted: true },
+        { role: "user", content: "what happened?" },
+      ]),
+    ).toBe(true);
+    expect(
+      previousAssistantWasInterrupted([
+        { role: "user", content: "add it" },
+        { role: "assistant", content: "Added." },
+        { role: "user", content: "what happened?" },
+      ]),
+    ).toBe(false);
+  });
+
+  it("compacts search and menu results without losing required fields", () => {
+    const search = compactToolResult("search_restaurants", {
+      restaurants: [
+        {
+          id: "R1",
+          name: "Chaat Hub",
+          city: "Bengaluru",
+          cuisine: "Indian",
+          rating: 4.4,
+          is_open: true,
+          price_band: 2,
+          distance_km: 2.1,
+          eta_minutes: 21,
+          safe_dishes_for_you: 4,
+          internal_only: "drop me",
+        },
+      ],
+      hint: "Try these",
+    }) as { restaurants: Array<Record<string, unknown>>; hint?: string };
+    expect(search.hint).toBeUndefined();
+    expect(search.restaurants).toEqual([
+      { id: "R1", name: "Chaat Hub", rating: 4.4, eta_minutes: 21, price_band: 2 },
+    ]);
+
+    const empty = compactToolResult("search_restaurants", {
+      restaurants: [],
+      hint: "No restaurant matched.",
+    });
+    expect(empty).toEqual({ restaurants: [], hint: "No restaurant matched." });
+
+    const menu = compactToolResult(
+      "get_menu",
+      {
+        restaurant: { id: "R1", name: "Chaat Hub" },
+        dishes: [
+          ...Array.from({ length: 20 }, (_, index) => ({
+            id: `D${index + 1}`,
+            name: `Dish ${index + 1}`,
+            price: 120 + index,
+            veg_type: "veg",
+            veg: true,
+            safe_for_you: index % 2 === 0,
+            allergens: ["dairy"],
+            violations: ["diet"],
+            eta_minutes: 15,
+            jain_friendly: true,
+          })),
+          {
+            id: "D21",
+            name: "Unsafe Masala Dosa",
+            price: 150,
+            veg_type: "veg",
+            safe_for_you: false,
+          },
+          {
+            id: "D22",
+            name: "Safe Masala Dosa",
+            price: 160,
+            veg_type: "veg",
+            safe_for_you: true,
+          },
+        ],
+      },
+      "get me masala dosa",
+    ) as { dishes: Array<Record<string, unknown>>; note?: string };
+    expect(menu.dishes).toHaveLength(20);
+    expect(menu.note).toBe("+2 more: use search_restaurants with the dish name");
+    // Safe + word-matched dish ranks first; safe dishes precede unsafe ones.
+    expect(menu.dishes[0]).toEqual({
+      id: "D22",
+      name: "Safe Masala Dosa",
+      price: 160,
+      veg_type: "veg",
+      safe_for_you: true,
+    });
+    expect(menu.dishes[0]).not.toHaveProperty("allergens");
+    expect(menu.dishes[0]).not.toHaveProperty("violations");
+  });
+
+  it("normalizes add_to_cart keys for duplicate detection", () => {
+    expect(addToCartKey({ dish_id: "D1" })).toBe("D1:1");
+    expect(addToCartKey({ dish_id: " D1 ", qty: 1 })).toBe("D1:1");
+    expect(addToCartKey({ dish_id: "D1", qty: 2 })).toBe("D1:2");
+  });
+
+  it("blocks add_to_cart on unknown dish or name mismatch, and allows word-share or offered references", () => {
+    const unknown = gateAddToCart({
+      dishId: "D0001",
+      latestUserMessage: "Add D0001",
+      messages: [{ role: "user", content: "I'm hungry" }],
+    });
+    expect(unknown).toMatchObject({
+      allow: false,
+      code: "invalid_input",
+      hint: "Call get_menu first to verify the dish name",
+    });
+
+    const mismatch = gateAddToCart({
+      dishId: "D0001",
+      latestUserMessage: "Add masala dosa",
+      messages: [{ role: "user", content: "Add masala dosa" }],
+      turnDishes: new Map([["D0001", "Paneer Tikka"]]),
+    });
+    expect(mismatch).toMatchObject({
+      allow: false,
+      code: "invalid_input",
+      hint: "Call get_menu first to verify the dish name",
+    });
+    if (!mismatch.allow) {
+      expect(mismatch.message).toContain("Paneer Tikka");
+    }
+
+    const wordShare = gateAddToCart({
+      dishId: "D0001",
+      latestUserMessage: "Add paneer tikka please",
+      messages: [{ role: "user", content: "Add paneer tikka please" }],
+      turnDishes: new Map([["D0001", "Paneer Tikka"]]),
+    });
+    expect(wordShare).toEqual({ allow: true });
+
+    for (const reply of ["yes", "add the listed items", "add it", "add the first one"]) {
+      const allowed = gateAddToCart({
+        dishId: "D0001",
+        latestUserMessage: reply,
+        messages: [
+          { role: "user", content: "I'm hungry" },
+          { role: "assistant", content: "I recommend Paneer Tikka (Rs 220). Want me to add it?" },
+          { role: "user", content: reply },
+        ],
+        turnDishes: new Map([["D0001", "Paneer Tikka"]]),
+      });
+      expect(allowed).toEqual({ allow: true });
+    }
+  });
+
+  it("formats deterministic fallback summaries for state-changing tools", () => {
+    expect(
+      formatStateToolSummary("place_order", { order_id: "ord_123", total: 350, eta_minutes: 25 }),
+    ).toBe("Order ord_123 placed, total ₹350, ETA 25 min.");
+    expect(formatStateToolSummary("cancel_order", { order_id: "ord_123" })).toBe("Order ord_123 cancelled.");
+    expect(formatStateToolSummary("add_to_cart", { items: [{}, {}], total: 400 })).toBe(
+      "Cart updated: 2 items, total ₹400.",
+    );
+  });
+
+  it("keeps order_id and confirmation_id in trimmed history and compacts matching_dishes", () => {
+    const trimmed = trimHistory([
+      {
+        role: "user",
+        content: "order",
+      },
+      {
+        role: "assistant",
+        content: "Placed.",
+        toolCalls: [
+          {
+            id: "1",
+            name: "preview_order",
+            args: {},
+            result: { confirmation_id: "cf_keep_1" },
+            status: "done",
+          },
+          {
+            id: "2",
+            name: "place_order",
+            args: {},
+            result: { order_id: "ord_keep_9", status: "PLACED" },
+            status: "done",
+          },
+        ],
+      },
+    ]);
+    expect(trimmed[1]?.content).toContain("cf_keep_1");
+    expect(trimmed[1]?.content).toContain("ord_keep_9");
+
+    const compacted = compactToolResult("search_restaurants", {
+      restaurants: [
+        {
+          id: "R1",
+          name: "Chaat Hub",
+          rating: 4.4,
+          eta_minutes: 21,
+          price_band: 2,
+          matching_dishes: [{ id: "D1", name: "Samosa", price: 60, safe_for_you: true, extra: "x" }],
+        },
+      ],
+    }) as { restaurants: Array<{ matching_dishes?: unknown[] }> };
+    expect(compacted.restaurants[0]?.matching_dishes).toEqual([
+      { id: "D1", name: "Samosa", price: 60, safe_for_you: true },
+    ]);
+  });
+
+  it("puts model_not_found / 404 on a 10-minute cooldown and skips it on later steps", async () => {
+    const cooldowns = new Map<string, number>();
+    let now = 1_000;
+    const attempts: string[] = [];
+
+    const first = await runWithFallback({
+      models: ["missing-model", "good-model"],
+      cooldowns,
+      now: () => now,
+      attempt: async (model) => {
+        attempts.push(model);
+        if (model === "missing-model") throw { statusCode: 404, message: "model_not_found" };
+        return "ok-1";
+      },
+    });
+    expect(first.model).toBe("good-model");
+    expect(cooldowns.get("missing-model")).toBe(1_000 + MODEL_UNAVAILABLE_COOLDOWN_MS);
+    expect(MODEL_UNAVAILABLE_COOLDOWN_MS).toBe(10 * 60_000);
+
+    // 5 minutes later, missing-model is still on cooldown and must be skipped.
+    now += 5 * 60_000;
+    const second = await runWithFallback({
+      models: ["missing-model", "good-model"],
+      cooldowns,
+      now: () => now,
+      attempt: async (model) => {
+        attempts.push(model);
+        return "ok-2";
+      },
+    });
+    expect(second.model).toBe("good-model");
+    expect(attempts).toEqual(["missing-model", "good-model", "good-model"]);
+  });
+});

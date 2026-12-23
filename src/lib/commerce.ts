@@ -5,8 +5,18 @@ import { dishViolations, safeSql } from "./safety";
 import { MAX_CITY, MAX_CUISINE, MAX_NAME, plainName } from "./guards";
 
 export interface SearchFilters {
-  city?: string; cuisine?: string; query?: string; max_price_band?: number; min_rating?: number;
+  city?: string; cuisine?: string; query?: string; dish?: string; max_price_band?: number; min_rating?: number;
   open_only?: boolean; max_eta_minutes?: number; safe_only?: boolean; limit?: number;
+}
+
+const SEARCH_STOPWORDS = new Set(["and", "the", "a", "some", "please"]);
+
+export function extractDishTerms(query: string): string[] {
+  const raw = query
+    .split(/[\s,]+|\band\b/i)
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s.length > 0 && !SEARCH_STOPWORDS.has(s) && !/^\d+$/.test(s));
+  return [...new Set(raw)];
 }
 
 export async function searchRestaurants(u: User, f: SearchFilters = {}) {
@@ -15,23 +25,75 @@ export async function searchRestaurants(u: User, f: SearchFilters = {}) {
   const add = (v: any) => (p.push(v), `$${p.length}`);
   w.push(`r.city ILIKE ${add(f.city ?? u.city)}`);
   if (f.cuisine) w.push(`r.cuisine ILIKE ${add(f.cuisine)}`);
-  if (f.query) { const x = add(`%${f.query}%`); w.push(`(r.name ILIKE ${x} OR r.cuisine ILIKE ${x} OR EXISTS(SELECT 1 FROM dishes dq WHERE dq.restaurant_id=r.id AND dq.name ILIKE ${x}))`); }
+
+  const dishTerms = f.query ? extractDishTerms(f.query) : [];
+  const termParams = dishTerms.map((term) => add(`%${term}%`));
+
+  if (f.query) {
+    const full = add(`%${f.query}%`);
+    const dishCond =
+      termParams.length > 0
+        ? ` OR EXISTS(SELECT 1 FROM dishes dq WHERE dq.restaurant_id=r.id AND (${termParams.map((tp) => `dq.name ILIKE ${tp}`).join(" OR ")}))`
+        : "";
+    // Match restaurant name/cuisine with the whole query phrase; match dish names on any non-stopword term.
+    w.push(`(r.name ILIKE ${full} OR r.cuisine ILIKE ${full}${dishCond})`);
+  }
+  if (f.dish) { const x = add(`%${f.dish}%`); w.push(`EXISTS(SELECT 1 FROM dishes dq WHERE dq.restaurant_id=r.id AND dq.name ILIKE ${x} AND ${safeSql("dq", "$1", "$2")}))`); }
   if (f.max_price_band) w.push(`r.price_band <= ${add(f.max_price_band)}`);
   if (f.min_rating) w.push(`r.rating >= ${add(f.min_rating)}`);
   if (f.open_only) w.push("r.is_open");
   const safe = f.safe_only !== false;
+
+  const matchScoreSql =
+    termParams.length > 0
+      ? termParams
+          .map((tp) => `(CASE WHEN EXISTS(SELECT 1 FROM dishes dm WHERE dm.restaurant_id=r.id AND dm.name ILIKE ${tp}) THEN 1 ELSE 0 END)`)
+          .join(" + ")
+      : "0";
+  const dishFilterSql =
+    termParams.length > 0
+      ? ` AND (${termParams.map((tp) => `m.name ILIKE ${tp}`).join(" OR ")})`
+      : f.dish
+        ? ` AND m.name ILIKE ${add(`%${f.dish}%`)}`
+        : "";
+
   const rows = await q(
     `SELECT r.*, avg(d.prep_minutes) AS avg_prep,
-       count(*) FILTER (WHERE ${safeSql("d", "$1", "$2")})::int AS safe_dishes
+       count(*) FILTER (WHERE ${safeSql("d", "$1", "$2")})::int AS safe_dishes,
+       (${matchScoreSql})::int AS match_score,
+       COALESCE((
+         SELECT jsonb_agg(jsonb_build_object(
+           'id', m.id, 'name', m.name, 'price', m.price,
+           'veg_type', m.veg_type, 'jain_friendly', m.jain_friendly, 'allergens', m.allergens
+         ))
+         FROM (
+           SELECT m.id, m.name, m.price, m.veg_type, m.jain_friendly, m.allergens
+           FROM dishes m
+           WHERE m.restaurant_id = r.id AND ${safeSql("m", "$1", "$2")}${dishFilterSql}
+           ORDER BY m.id
+           LIMIT 5
+         ) m
+       ), '[]'::jsonb) AS _matching_dishes
      FROM restaurants r JOIN dishes d ON d.restaurant_id=r.id
-     WHERE ${w.join(" AND ")} GROUP BY r.id ORDER BY r.rating DESC, r.id`, p);
+     WHERE ${w.join(" AND ")} GROUP BY r.id ORDER BY match_score DESC, r.rating DESC, r.id`, p);
   const out = rows
     .filter((r) => !safe || r.safe_dishes > 0)
     .map((r) => {
       const dist = km(u.lat, u.lng, r.lat, r.lng);
+      const matches: any[] = [];
+      for (const d of r._matching_dishes ?? []) {
+        if (matches.length >= 5) break;
+        const violations = dishViolations(u, d as any);
+        matches.push({
+          id: d.id,
+          name: plainName(d.name),
+          price: d.price,
+          safe_for_you: violations.length === 0,
+        });
+      }
       return { id: r.id, name: plainName(r.name), city: plainName(r.city, MAX_CITY), cuisine: plainName(r.cuisine, MAX_CUISINE), rating: r.rating, price_band: r.price_band,
         is_open: r.is_open, open_hours: r.open_hours == null ? null : plainName(r.open_hours, MAX_NAME), distance_km: +dist.toFixed(1),
-        eta_minutes: etaMinutes(Number(r.avg_prep), dist), safe_dishes_for_you: r.safe_dishes };
+        eta_minutes: etaMinutes(Number(r.avg_prep), dist), safe_dishes_for_you: r.safe_dishes, matching_dishes: matches };
     })
     .filter((r) => !f.max_eta_minutes || r.eta_minutes <= f.max_eta_minutes);
   return out.slice(0, Math.min(f.limit ?? 20, 50));
