@@ -16,6 +16,7 @@ next-env.d.ts
 
 # env and secrets
 .env
+.env.local
 .env.*
 !.env.example
 *.pem
