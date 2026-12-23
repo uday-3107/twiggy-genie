@@ -2,7 +2,7 @@
 
 Order food from any AI assistant over MCP. A food-ordering backend (restaurants, menus, carts, orders), an authenticated MCP server that exposes it as tools, and a chat app (Genie) that uses those tools. Allergen, diet and spend rules are enforced in code, so a misbehaving model or a prompt-injected restaurant description cannot break them.
 
-**Status:** Days 1–3 built. Day 3 adds the MCP server and is verified locally; the live demo currently serves Day 2 until redeployed. Sections marked *coming* are not built yet. See `phases.md`.
+**Status:** Days 1–3 built and deployed; live MCP verified in MCP Inspector. Sections marked *coming* are not built yet. See `phases.md`.
 
 **Live demo:** https://twiggy-genie-five-pi.vercel.app/
 
@@ -145,7 +145,7 @@ All routes except the two token routes need `Authorization: Bearer <token>`. Err
 | `track_order` | Live status, ETA and timeline |
 | `cancel_order` | Cancel before `PREPARING` |
 
-Every tool declares zod `inputSchema` and `outputSchema`. Success returns the same JSON in `content[0].text` and `structuredContent`; errors set `isError: true` with `{error, message, hint}`. Restaurant descriptions are never returned.
+Every tool declares zod `inputSchema` and `outputSchema`. Success returns the same JSON in `content[0].text` and `structuredContent`. Errors set `isError: true` with `{error, message, hint}` in `content[0].text` only and omit `structuredContent`, because clients validate it against the tool's `outputSchema`. Restaurant descriptions are never returned.
 
 ### Verify with MCP Inspector
 1. Start locally: `PGLITE_DIR=memory npm run dev`.
@@ -159,7 +159,7 @@ Every tool declares zod `inputSchema` and `outputSchema`. Success returns the sa
 3. Run `npx @modelcontextprotocol/inspector`. In the UI choose transport **Streamable HTTP**, URL `http://localhost:3000/mcp`, and add header `Authorization: Bearer <token>`.
 4. Connect, list tools (expect 8), then call `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
 
-For the deployed app, use `https://twiggy-genie-five-pi.vercel.app/mcp` after Day 3 is deployed.
+For the deployed app, use `https://twiggy-genie-five-pi.vercel.app/mcp` (verified live in MCP Inspector).
 
 ## Engineering decisions
 - **One deployment** for API, MCP and UI: one link, one codebase, no CORS.
@@ -183,7 +183,7 @@ npx tsc --noEmit  # type check
 Agent and eval tests: *coming Days 4-6*. Eval results: *coming Day 6*.
 
 ## Limitations and next steps
-- Genie UI is not built yet. Day 3 MCP code is not yet deployed to the live URL.
+- Genie UI and Groq agent are not built yet.
 - The confirmation is consumed just before the order row is inserted; if that insert fails, the user must preview again. No double orders are possible (see `DECISIONS.md`).
 - Dataset quirks: `spice_level` includes 0 (README says 1 to 5); sample intent 6 names "Spice House 7", which matches no restaurant exactly.
 - Distance uses straight-line km at a fixed speed, not real routing.
