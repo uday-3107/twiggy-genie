@@ -1,11 +1,12 @@
 import { z } from "zod";
 import { listOrders, placeOrder } from "@/lib/orders";
 import { json, withUser } from "@/lib/http";
+import { MAX_ID } from "@/lib/guards";
 
 export const dynamic = "force-dynamic";
 
 const PlaceIn = z.object({
-  confirmation_id: z.string().min(1),
+  confirmation_id: z.string().trim().min(1).max(MAX_ID),
   acknowledge: z.boolean().optional(),
 });
 

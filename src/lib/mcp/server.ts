@@ -27,6 +27,23 @@ function errorResult(error: string, message: string, hint: string): ToolResult {
   return { isError: true, content: [{ type: "text", text: JSON.stringify(data) }] };
 }
 
+// SDK schema validation runs before tool handlers, so route its plain-text errors through the same JSON shape.
+function sdkError(message: string): ToolResult {
+  const validationAt = message.indexOf("Input validation error");
+  if (validationAt !== -1) {
+    return errorResult(
+      "invalid_input",
+      message.slice(validationAt + "Input validation error".length).replace(/^:\s*/, ""),
+      "Check the tool arguments against tools/list inputSchema and retry with valid values.",
+    );
+  }
+  if (/Tool .+ not found/.test(message)) {
+    return errorResult("not_found", message, "Call tools/list to see the available tools.");
+  }
+  console.error("MCP protocol error", message);
+  return errorResult("server_error", "Something went wrong.", "Try again.");
+}
+
 async function run<T extends object>(fn: () => Promise<T>): Promise<ToolResult> {
   try {
     return ok(await fn());
@@ -151,6 +168,8 @@ function orderOut(o: Awaited<ReturnType<typeof trackOrder>>): z.infer<typeof S.O
 // One server per authenticated request, with the user captured in this closure.
 export function buildMcpServer(user: User) {
   const server = new McpServer({ name: "twiggy-genie", version: "1.0.0" });
+  // The SDK's error factory is private and turns schema validation failures into plain text before run().
+  (server as unknown as { createToolError: (message: string) => ToolResult }).createToolError = sdkError;
 
   server.registerTool(
     "search_restaurants",
@@ -240,7 +259,7 @@ export function buildMcpServer(user: User) {
     "place_order",
     {
       description:
-        "Place an order using a confirmation_id from preview_order. Call only after the user's explicit yes. If the total is above Rs 2,000, ask again and pass acknowledge=true. Never invent a confirmation id.",
+        "Place an order using a confirmation_id from preview_order. Call only after the user's explicit yes. If the total is above the user's budget or Rs 2,000, ask again and pass acknowledge=true. Never invent a confirmation id.",
       inputSchema: S.PlaceIn,
       outputSchema: S.OrderOut,
     },

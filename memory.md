@@ -3,7 +3,7 @@
 Working log. Update at the end of every work session: what is done, what is in progress, what is next.
 
 ## Current focus
-- **Phase:** Day 3 complete, deployed and verified (local and live MCP in MCP Inspector); next is Day 4
+- **Phase:** Day 4 guardrail hardening complete and tested locally; Day 4 changes not deployed yet
 - **Working on:** nothing in progress
 - **Files in progress:** none
 
@@ -48,23 +48,30 @@ Working log. Update at the end of every work session: what is done, what is in p
 - [x] 34 tests passing; `npx tsc --noEmit` clean
 - [x] Local and live MCP verified in MCP Inspector
 
+### Day 4 guardrails (local)
+- [x] `src/lib/auth.ts`: `ProfileIn` normalises known allergens, rejects unknown ones, caps lengths/budget; added default-free `ProfilePatchIn` so `PATCH /api/me` preserves omitted fields (allergens no longer wiped)
+- [x] `src/lib/orders.ts`: budget enforced at `place_order` with existing `over_limit_reconfirm` (option A); one `acknowledge: true` covers budget and ₹2,000; fresh cart total must match confirmation total; mixed-restaurant recheck in `assertOrderable`; order IDs/confirmation IDs length-checked; order names sanitised
+- [x] `src/lib/guards.ts`: `plainName` (strip control/format chars, collapse whitespace, cap 80) plus shared length/budget limits
+- [x] `src/lib/mcp/schemas.ts` + `server.ts`: max lengths on all tool inputs; SDK schema-validation failures now return `{error:"invalid_input",message,hint}` JSON text with `isError: true` and no `structuredContent`
+- [x] `commerce.ts` / `cart.ts` / REST routes: names sanitised at output; restaurant/menu query validation; cart/order/profile input limits; menu 404 uses structured `{error,message,hint}`; invalid profile uses `invalid_input`
+- [x] `tests/guardrails.test.ts`: 18 tests covering diet/allergen revalidation for every diet, intents 12/19/26/33/40, PATCH allergen preservation, budget option A, 2000/2001 boundary, MCP validation errors, mixed cart, injection descriptions, name sanitising, address stripping, isolation, input hardening
+- [x] Full suite: 52 tests passing; `npx tsc --noEmit` clean
+- [x] Docs: `ARCHITECTURE.md` rule → file → test table; README guardrail/error/test updates; `rules.md` budget ask; `DECISIONS.md` entries
+
 ## Next up
-Day 4 only:
-1. Budget handling
-2. Prompt-injection checks
-3. Per-user isolation tests
-4. Review the ₹2,000 re-confirm
+1. Deploy Day 4 guardrails and verify manually on local + live (REST + MCP Inspector)
+2. Then Genie UI/agent and eval work per `phases.md`
 
 ## Open items
-- `GROQ_API_KEY`, `GROQ_MODEL`: needed from Day 4 (Genie); keep out of git
+- `GROQ_API_KEY`, `GROQ_MODEL`: needed for agent work; keep out of git
 - `npm install` reported 2 advisories (1 moderate, 1 high); not auto-fixed, revisit before submission
 
 ## Known issues
+- Day 4 guardrail changes are local only until the next deploy
 - `spice_level` has 0 values in the dataset, though the dataset README says 1 to 5
 - Intent 6 names "Spice House 7", which matches no restaurant exactly
 - Delivery address defaults to the city centre
 - Order insert happens after confirmation consume; a rare insert failure requires a new preview (single-use prevents double orders)
-- Agent-facing guardrails (budget question, prompt-injected descriptions, ₹2,000 ask) are only expressed in tool descriptions so far; model-level checks arrive Day 4
 - Genie UI and Groq agent not started
 
 ## Decisions

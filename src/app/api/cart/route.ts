@@ -1,11 +1,12 @@
 import { z } from "zod";
 import { MAX_QTY, addToCart, clearCart, viewCart } from "@/lib/cart";
 import { json, withUser } from "@/lib/http";
+import { MAX_ID } from "@/lib/guards";
 
 export const dynamic = "force-dynamic";
 
 const AddIn = z.object({
-  dish_id: z.string().min(1),
+  dish_id: z.string().trim().min(1).max(MAX_ID),
   qty: z.number().int().min(1).max(MAX_QTY).default(1),
 });
 

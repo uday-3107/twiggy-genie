@@ -1,38 +1,42 @@
 import { z } from "zod";
+import { MAX_CITY, MAX_CUISINE, MAX_ID, MAX_ORDER_ETA, MAX_QUERY } from "../guards";
+
+const Id = z.string().trim().min(1).max(MAX_ID);
+const Query = z.string().trim().min(1).max(MAX_QUERY);
 
 // Inputs are deliberately small: the model sends ids and filters, never a user id.
 export const SearchIn = z.object({
-  query: z.string().min(1).optional().describe("Restaurant name, cuisine or dish name to match"),
-  city: z.string().min(1).optional().describe("City; defaults to the user's city"),
-  cuisine: z.string().min(1).optional(),
+  query: Query.optional().describe("Restaurant name, cuisine or dish name to match"),
+  city: z.string().trim().min(1).max(MAX_CITY).optional().describe("City; defaults to the user's city"),
+  cuisine: z.string().trim().min(1).max(MAX_CUISINE).optional(),
   open_only: z.boolean().optional(),
   max_price_band: z.number().int().min(1).max(4).optional(),
   min_rating: z.number().min(0).max(5).optional(),
-  max_eta_minutes: z.number().int().positive().optional(),
+  max_eta_minutes: z.number().int().positive().max(MAX_ORDER_ETA).optional(),
   limit: z.number().int().min(1).max(10).optional().describe("Defaults to 5, max 10"),
 });
 
 export const MenuIn = z.object({
-  restaurant_id: z.string().min(1),
-  max_price: z.number().int().positive().optional(),
+  restaurant_id: Id,
+  max_price: z.number().int().positive().max(1_000_000).optional(),
   spice_min: z.number().int().min(0).max(5).optional(),
-  query: z.string().min(1).optional(),
+  query: Query.optional(),
   safe_only: z.boolean().optional(),
 });
 
 export const AddIn = z.object({
-  dish_id: z.string().min(1),
+  dish_id: Id,
   qty: z.number().int().min(1).max(99).default(1),
 });
 
 export const EmptyIn = z.object({});
 
 export const PlaceIn = z.object({
-  confirmation_id: z.string().min(1),
+  confirmation_id: Id,
   acknowledge: z.boolean().optional().default(false),
 });
 
-export const OrderIdIn = z.object({ order_id: z.string().min(1) });
+export const OrderIdIn = z.object({ order_id: Id });
 
 const RestaurantCard = z.object({
   id: z.string(),

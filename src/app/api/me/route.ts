@@ -1,5 +1,5 @@
 import { q } from "@/lib/db";
-import { ProfileIn } from "@/lib/auth";
+import { ProfilePatchIn } from "@/lib/auth";
 import { CITY_CENTRE } from "@/lib/geo";
 import { json, withUser } from "@/lib/http";
 
@@ -9,9 +9,12 @@ export const GET = (req: Request) => withUser(req, async (u) => json(u));
 
 export const PATCH = (req: Request) =>
   withUser(req, async (u) => {
-    const body = ProfileIn.partial().safeParse(await req.json().catch(() => null));
+    const body = ProfilePatchIn.safeParse(await req.json().catch(() => null));
     if (!body.success) {
-      return json({ error: "invalid_input", message: "Invalid profile.", hint: "Check diet, city and allergens.", issues: body.error.issues }, 400);
+      return json(
+        { error: "invalid_input", message: "Invalid profile.", hint: "Check diet, city, budget and allergens.", issues: body.error.issues },
+        400,
+      );
     }
     const next = { ...u, ...body.data };
     // A new city means a new ETA origin. Without this, distance and delivery stay stale.

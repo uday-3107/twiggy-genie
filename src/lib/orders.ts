@@ -4,6 +4,7 @@ import type { User } from "./auth";
 import { cartHash, viewCart, type CartView } from "./cart";
 import { minutesSince, statusAt, timeline, type TrackStatus } from "./simulator";
 import { fail } from "./errors";
+import { MAX_ID, plainName } from "./guards";
 
 const TTL_MS = 10 * 60 * 1000;
 const RE_CONFIRM_ABOVE = 2000;
@@ -13,20 +14,34 @@ function deliveryAddress(u: User) {
   return u.address?.trim() || `${u.city} city centre`;
 }
 
-// Re-check everything at preview and place time, so a profile or restaurant change cannot slip through.
-function assertOrderable(u: User, cart: CartView) {
+// Re-check everything at preview and place time, so a profile, restaurant or cart change cannot slip through.
+async function assertOrderable(u: User, cart: CartView) {
   if (!cart.restaurant || cart.items.length === 0) {
     fail("wrong_state", "Your cart is empty.", "Add a dish before previewing or placing an order.");
   }
+  const restaurants = await q(
+    `SELECT DISTINCT d.restaurant_id
+       FROM cart_items c JOIN dishes d ON d.id = c.dish_id
+      WHERE c.user_id = $1
+      LIMIT 2`,
+    [u.id],
+  );
+  if (restaurants.length > 1) {
+    fail(
+      "wrong_state",
+      "Your cart has items from more than one restaurant.",
+      "Clear the cart and add dishes from one restaurant only.",
+    );
+  }
   if (!cart.restaurant.is_open) {
-    fail("restaurant_closed", `${cart.restaurant.name} is closed right now.`, "Choose an open restaurant.");
+    fail("restaurant_closed", `${plainName(cart.restaurant.name)} is closed right now.`, "Choose an open restaurant.");
   }
   const bad = cart.items.find((i) => !i.safe_for_you);
   if (bad) {
     const allergen = bad.violations.some((v) => v.startsWith("contains allergen"));
     fail(
       allergen ? "allergen_violation" : "diet_violation",
-      `${bad.name}: ${bad.violations.join("; ")}.`,
+      `${plainName(bad.name)}: ${bad.violations.join("; ")}.`,
       "Remove that dish or update your profile.",
     );
   }
@@ -36,7 +51,7 @@ function assertOrderable(u: User, cart: CartView) {
 export async function previewOrder(u: User, opts: { now?: Date } = {}) {
   const now = opts.now ?? new Date();
   const cart = await viewCart(u);
-  const restaurant = assertOrderable(u, cart);
+  const restaurant = await assertOrderable(u, cart);
   const id = "cf_" + crypto.randomBytes(18).toString("base64url");
   const expiresAt = new Date(now.getTime() + TTL_MS);
   await q(
@@ -67,6 +82,9 @@ export async function placeOrder(
   if (!confirmationId) {
     fail("confirmation_required", "A confirmation id is required.", "Call preview_order, show the summary, then place the order.");
   }
+  if (confirmationId.length > MAX_ID) {
+    fail("invalid_input", "Invalid confirmation id.", "Call preview_order to get a fresh id.");
+  }
 
   // Check the id before the cart so a used id reports "used", not "empty cart".
   const [confirmation] = await q(
@@ -84,14 +102,26 @@ export async function placeOrder(
   }
 
   const cart = await viewCart(u);
-  const restaurant = assertOrderable(u, cart);
+  const restaurant = await assertOrderable(u, cart);
   if (cartHash(cart.items) !== confirmation.cart_hash) {
     fail("confirmation_required", "Your cart changed after the preview.", "Call preview_order again to get a new confirmation.");
   }
-  if (Number(confirmation.total) > RE_CONFIRM_ABOVE && !acknowledge) {
+  if (Number(confirmation.total) !== cart.total) {
+    fail("confirmation_required", "Prices changed after the preview.", "Call preview_order again for an updated total.");
+  }
+
+  const overBudget = u.budget != null && cart.total > u.budget;
+  const overLimit = cart.total > RE_CONFIRM_ABOVE;
+  if (!acknowledge && (overBudget || overLimit)) {
+    const message =
+      overBudget && overLimit
+        ? `The total is above your ₹${u.budget} budget and the ₹${RE_CONFIRM_ABOVE} re-confirmation limit.`
+        : overBudget
+          ? `The total is above your ₹${u.budget} budget.`
+          : `The total is above the ₹${RE_CONFIRM_ABOVE} re-confirmation limit.`;
     fail(
       "over_limit_reconfirm",
-      `The total is above the ₹${RE_CONFIRM_ABOVE} re-confirmation limit.`,
+      message,
       "Ask the user to confirm the higher amount, then retry with acknowledge=true.",
     );
   }
@@ -111,12 +141,12 @@ export async function placeOrder(
   await q(
     `INSERT INTO orders(id, user_id, restaurant_id, total, eta_minutes, address, lat, lng, placed_at)
      VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-    [orderId, u.id, restaurant.id, Number(confirmation.total), cart.eta_minutes ?? 0, deliveryAddress(u), u.lat, u.lng, now],
+    [orderId, u.id, restaurant.id, cart.total, cart.eta_minutes ?? 0, deliveryAddress(u), u.lat, u.lng, now],
   );
   for (const item of cart.items) {
     await q(
       "INSERT INTO order_items(order_id, dish_id, name, qty, price) VALUES($1, $2, $3, $4, $5)",
-      [orderId, item.dish_id, item.name, item.qty, item.price],
+      [orderId, item.dish_id, plainName(item.name), item.qty, item.price],
     );
   }
   await q("DELETE FROM cart_items WHERE user_id = $1", [u.id]);
@@ -125,6 +155,9 @@ export async function placeOrder(
 
 export async function trackOrder(u: User, orderId: string, opts: { now?: Date } = {}) {
   const now = opts.now ?? new Date();
+  if (typeof orderId !== "string" || orderId.length > MAX_ID) {
+    fail("invalid_input", "Invalid order id.", "Use the order id returned by place_order.");
+  }
   const [order] = await q(
     `SELECT o.*, r.name AS restaurant_name
        FROM orders o JOIN restaurants r ON r.id = o.restaurant_id
@@ -146,8 +179,12 @@ export async function trackOrder(u: User, orderId: string, opts: { now?: Date } 
   return {
     order_id: order.id,
     status,
-    restaurant: { id: order.restaurant_id, name: order.restaurant_name },
-    items: items.map((i) => ({ ...i, line_total: Number(i.price) * Number(i.qty) })),
+    restaurant: { id: order.restaurant_id, name: plainName(order.restaurant_name) },
+    items: items.map((i) => ({
+      ...i,
+      name: plainName(i.name),
+      line_total: Number(i.price) * Number(i.qty),
+    })),
     total: order.total,
     eta_minutes: order.eta_minutes,
     placed_at: placedAt.toISOString(),
@@ -161,6 +198,9 @@ export async function trackOrder(u: User, orderId: string, opts: { now?: Date } 
 
 export async function cancelOrder(u: User, orderId: string, opts: { now?: Date } = {}) {
   const now = opts.now ?? new Date();
+  if (typeof orderId !== "string" || orderId.length > MAX_ID) {
+    fail("invalid_input", "Invalid order id.", "Use the order id returned by place_order.");
+  }
   const [order] = await q(
     "SELECT id, cancelled_at, placed_at, eta_minutes FROM orders WHERE id = $1 AND user_id = $2",
     [orderId, u.id],
@@ -197,7 +237,7 @@ export async function listOrders(u: User, opts: { now?: Date } = {}) {
   );
   return rows.map((o) => ({
     order_id: o.id,
-    restaurant: { id: o.restaurant_id, name: o.restaurant_name },
+    restaurant: { id: o.restaurant_id, name: plainName(o.restaurant_name) },
     total: o.total,
     items_count: o.items_count,
     status: o.cancelled_at

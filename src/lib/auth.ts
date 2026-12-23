@@ -2,21 +2,60 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import { q } from "./db";
 import { CITY_CENTRE, normCity } from "./geo";
+import { MAX_BUDGET, MAX_CITY } from "./guards";
 
 export const DIETS = ["veg", "jain", "eggetarian", "nonveg"] as const;
 export const ALLERGENS = ["gluten", "tree_nut", "peanut", "soy", "dairy", "egg", "shellfish"] as const;
 export type Diet = (typeof DIETS)[number];
 export interface User { id: string; diet: Diet; allergens: string[]; city: string; budget: number | null; lat: number; lng: number; address: string | null; }
 
-const normAllergen = (a: string) => a.trim().toLowerCase().replace(/[\s-]+/g, "_").replace(/^nuts?$/, "tree_nut").replace(/^peanuts$/, "peanut");
+const ALLERGEN_ALIASES: Record<string, string> = {
+  nut: "tree_nut",
+  nuts: "tree_nut",
+  tree_nuts: "tree_nut",
+  peanuts: "peanut",
+  eggs: "egg",
+  milk: "dairy",
+  soya: "soy",
+};
+const normAllergen = (a: string) => {
+  const key = a.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  return ALLERGEN_ALIASES[key] ?? key;
+};
+
+const AllergenIn = z.string().trim().min(1).max(32);
+const AllergensIn = z
+  .array(AllergenIn)
+  .max(ALLERGENS.length)
+  .transform((list) => [...new Set(list.map(normAllergen).filter(Boolean))])
+  .refine((list) => list.every((a) => (ALLERGENS as readonly string[]).includes(a)), "unsupported allergen");
+const CityIn = z
+  .string()
+  .trim()
+  .max(MAX_CITY)
+  .refine((c) => normCity(c) !== null, "unsupported city")
+  .transform((c) => normCity(c)!);
+const BudgetIn = z.number().int().positive().max(MAX_BUDGET);
+const NameIn = z.string().trim().max(80);
+
 export const ProfileIn = z.object({
   diet: z.enum(DIETS),
-  allergens: z.array(z.string()).default([]).transform((a) => [...new Set(a.map(normAllergen).filter(Boolean))]),
-  city: z.string().refine((c) => normCity(c) !== null, "unsupported city").transform((c) => normCity(c)!),
-  budget: z.number().int().positive().optional(),
-  name: z.string().max(80).optional(),
+  allergens: AllergensIn.default([]),
+  city: CityIn,
+  budget: BudgetIn.optional(),
+  name: NameIn.optional(),
 });
 export type ProfileInput = z.infer<typeof ProfileIn>;
+
+// PATCH schema has no defaults: omitted fields must stay omitted so the route keeps the existing value.
+export const ProfilePatchIn = z.object({
+  diet: z.enum(DIETS).optional(),
+  allergens: AllergensIn.optional(),
+  city: CityIn.optional(),
+  budget: BudgetIn.optional(),
+  name: NameIn.optional(),
+});
+export type ProfilePatchInput = z.infer<typeof ProfilePatchIn>;
 
 const hash = (t: string) => crypto.createHash("sha256").update(t).digest("hex");
 

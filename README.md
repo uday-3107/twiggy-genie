@@ -2,7 +2,7 @@
 
 Order food from any AI assistant over MCP. A food-ordering backend (restaurants, menus, carts, orders), an authenticated MCP server that exposes it as tools, and a chat app (Genie) that uses those tools. Allergen, diet and spend rules are enforced in code, so a misbehaving model or a prompt-injected restaurant description cannot break them.
 
-**Status:** Days 1–3 built and deployed; live MCP verified in MCP Inspector. Sections marked *coming* are not built yet. See `phases.md`.
+**Status:** Days 1–3 built and deployed; live MCP verified in MCP Inspector. Day 4 guardrail hardening is built and tested locally; redeploy to ship it. Sections marked *coming* are not built yet. See `phases.md`.
 
 **Live demo:** https://twiggy-genie-five-pi.vercel.app/
 
@@ -11,10 +11,11 @@ Order food from any AI assistant over MCP. A food-ordering backend (restaurants,
 - Search restaurants by city, cuisine, rating, price, open status and ETA. Results show only places with at least one dish safe for you.
 - Menus mark each dish as safe or not for your profile, with the reason.
 - Cart: add, view, remove, clear. One restaurant per cart, closed restaurants and unsafe dishes are blocked.
-- Order preview returns a server-side confirmation id (10-minute TTL, single use, bound to the cart).
-- Place, track and cancel. Cancel is allowed only before `PREPARING`.
+- Order preview returns a server-side confirmation id (10-minute TTL, single use, bound to the cart). It flags `over_budget` and `requires_extra_confirmation` above ₹2,000.
+- Place, track and cancel. Cancel is allowed only before `PREPARING`. Placing above the user's budget or ₹2,000 needs one explicit `acknowledge: true`; both are re-checked in code against the fresh cart and profile.
 - Status simulator derives `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` from `placed_at`; no worker.
-- MCP server at `/mcp`: stateless Streamable HTTP, JSON responses, bearer auth, 8 zod-typed tools. Every tool calls the same services and guardrails as the REST API.
+- MCP server at `/mcp`: stateless Streamable HTTP, JSON responses, bearer auth, 8 zod-typed tools. Every tool calls the same services and guardrails as the REST API, and schema validation failures return the same structured JSON errors.
+- Profile `PATCH` preserves omitted fields, including allergens, and rejects unknown allergens.
 - *Coming:* Genie chat with streaming, visible tool calls and a live cart panel.
 
 ## Tech stack
@@ -73,12 +74,12 @@ The agent can only act through MCP tools, so it gets the same guardrails as any 
 ```
 data/        Provided dataset (restaurants, dishes, intents)
 src/lib/     db (schema + seed), auth (tokens), geo (ETA), safety (diet/allergen rules),
-             commerce (search, menu), cart, orders, simulator, errors (structured errors), http,
-             mcp/schemas (tool input/output schemas), mcp/server (8 tools)
+             guards (untrusted name sanitising + input limits), commerce (search, menu), cart,
+             orders, simulator, errors (structured errors), http, mcp/schemas, mcp/server
 src/app/     api/ REST routes: eval/token, auth/signup, me, restaurants, restaurants/:id/menu,
              cart, cart/:dishId, orders, orders/preview, orders/:id, orders/:id/cancel;
              mcp/route.ts (bearer auth, stateless JSON transport)
-tests/       vitest tests: safety/ETA, cart, orders, simulator, MCP
+tests/       vitest tests: safety/ETA, cart, orders, simulator, MCP, guardrails
 scripts/     seed.ts (eval.ts coming)
 ```
 
@@ -120,13 +121,13 @@ All routes except the two token routes need `Authorization: Bearer <token>`. Err
 |---|---|---|
 | POST | `/api/eval/token` | Fresh user from a profile, returns `{token}` |
 | POST | `/api/auth/signup` | Same, returns `{token, user}` |
-| GET / PATCH | `/api/me` | Read / update profile |
-| GET | `/api/restaurants` | Query: `city`, `cuisine`, `q`, `max_price_band`, `min_rating`, `max_eta`, `open_only`, `safe_only` (default true) |
+| GET / PATCH | `/api/me` | Read / update profile; omitted fields are preserved |
+| GET | `/api/restaurants` | Query: `city`, `cuisine`, `q`, `max_price_band`, `min_rating`, `max_eta`, `open_only`, `safe_only` (default true), `limit` |
 | GET | `/api/restaurants/:id/menu` | Query: `max_price`, `spice_min`, `q`, `safe_only` |
-| GET / POST / DELETE | `/api/cart` | View / add `{dish_id, qty?}` / clear |
+| GET / POST / DELETE | `/api/cart` | View / add `{dish_id, qty?}` (qty 1–99) / clear |
 | DELETE | `/api/cart/:dishId` | Remove one dish |
-| POST | `/api/orders/preview` | Re-validate cart, return `confirmation_id` (TTL 10 min) |
-| POST | `/api/orders` | Place `{confirmation_id, acknowledge?}`; `acknowledge` required above ₹2,000 |
+| POST | `/api/orders/preview` | Re-validate cart, return `confirmation_id` (TTL 10 min) and budget/₹2,000 flags |
+| POST | `/api/orders` | Place `{confirmation_id, acknowledge?}`; `acknowledge` required above budget or ₹2,000 |
 | GET | `/api/orders` | Recent orders for the token's user |
 | GET | `/api/orders/:id` | Track status, ETA and timeline |
 | POST | `/api/orders/:id/cancel` | Cancel before `PREPARING` |
@@ -138,14 +139,14 @@ All routes except the two token routes need `Authorization: Bearer <token>`. Err
 |---|---|
 | `search_restaurants` | Search restaurants; unknown names return an empty list plus a hint |
 | `get_menu` | Menu with prices, ETA and safe/unsafe flags |
-| `add_to_cart` | Add a dish; allergens, diet breaks and closed restaurants are rejected |
+| `add_to_cart` | Add a dish; allergens, diet breaks, closed restaurants and restaurant mixing are rejected |
 | `view_cart` | Current cart, total and ETA |
-| `preview_order` | Validate the cart and issue a single-use confirmation id |
-| `place_order` | Place with a confirmation id; explicit user yes and `acknowledge` above ₹2,000 |
+| `preview_order` | Validate the cart and issue a single-use confirmation id; flags budget and ₹2,000 |
+| `place_order` | Place with a confirmation id; explicit user yes, `acknowledge` above budget or ₹2,000 |
 | `track_order` | Live status, ETA and timeline |
 | `cancel_order` | Cancel before `PREPARING` |
 
-Every tool declares zod `inputSchema` and `outputSchema`. Success returns the same JSON in `content[0].text` and `structuredContent`. Errors set `isError: true` with `{error, message, hint}` in `content[0].text` only and omit `structuredContent`, because clients validate it against the tool's `outputSchema`. Restaurant descriptions are never returned.
+Every tool declares zod `inputSchema` and `outputSchema`, with length and quantity limits. Success returns the same JSON in `content[0].text` and `structuredContent`. Errors, including SDK schema-validation failures, set `isError: true` with `{error, message, hint}` in `content[0].text` only and omit `structuredContent`, because clients validate it against the tool's `outputSchema`. Restaurant descriptions are never returned; names are stripped of control characters and capped at 80 characters.
 
 ### Verify with MCP Inspector
 1. Start locally: `PGLITE_DIR=memory npm run dev`.
@@ -165,24 +166,29 @@ For the deployed app, use `https://twiggy-genie-five-pi.vercel.app/mcp` (verifie
 - **One deployment** for API, MCP and UI: one link, one codebase, no CORS.
 - **Safety rules in one module** with a TypeScript and a SQL version, so search, cart and order checks cannot drift apart.
 - **Tokens stored as sha256 hashes**, so a database leak does not leak usable tokens.
-- **Cart ETA uses the slowest dish** plus travel, so a mixed order is not promised too early.
+- **Cart ETA uses the slowest dish** plus travel, so prep time is not underestimated.
 - **Order status computed from time since placing**, not a background worker, so it works on serverless and tests can pass a clock.
 - **Confirmation id stored server-side**: the model cannot invent one, which makes "confirm before ordering" a code rule, not a prompt wish. The row is consumed by one atomic `UPDATE` guarded by user, expiry and cart hash.
 - **Cancel window is before `PREPARING`** (first 5 minutes), matching the lifecycle rule.
 - **Default delivery address is the city centre** for ETA. A real address book is out of scope.
 - **MCP is stateless JSON**: fresh server and transport per request, no sessions or SSE. That fits serverless, needs no sticky routing, and returns a complete response before the transport closes. `GET`/`DELETE` are 405 because there is no standing stream to open or end.
 - **MCP tools are thin wrappers** around the same services as REST, so confirmation ids, safety and isolation stay in code. Inputs and outputs are zod schemas; outputs omit restaurant descriptions and never echo untrusted text.
+- **Profile PATCH uses a default-free schema** (`ProfilePatchIn`), so omitting allergens preserves them. Unknown allergens are rejected; known aliases (`peanuts`, `nuts`) are normalised.
+- **Budget is enforced in code at `place_order`** using the existing `over_limit_reconfirm` error: preview still reports `over_budget`, and one `acknowledge: true` covers both budget and the ₹2,000 limit. The fresh profile budget and cart total are checked at place time.
+- **Mixed-restaurant carts are rechecked at preview and place** (`assertOrderable`), so an add race cannot turn into a cross-restaurant order.
+- **Untrusted names are sanitised at output** with `plainName` (control characters stripped, whitespace collapsed, capped at 80). Restaurant descriptions are never returned, and no route or tool accepts an address.
 
 More in `DECISIONS.md`.
 
 ## Testing
 ```
-npm test          # 34 tests: safety/ETA, cart, orders, simulator, MCP
+npm test          # 52 tests: safety/ETA, cart, orders, simulator, MCP, Day 4 guardrails
 npx tsc --noEmit  # type check
 ```
-Agent and eval tests: *coming Days 4-6*. Eval results: *coming Day 6*.
+Agent and eval tests: *coming*.
 
 ## Limitations and next steps
+- Day 4 guardrail changes need redeploying to the live URL.
 - Genie UI and Groq agent are not built yet.
 - The confirmation is consumed just before the order row is inserted; if that insert fails, the user must preview again. No double orders are possible (see `DECISIONS.md`).
 - Dataset quirks: `spice_level` includes 0 (README says 1 to 5); sample intent 6 names "Spice House 7", which matches no restaurant exactly.
