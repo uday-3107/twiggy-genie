@@ -163,6 +163,23 @@ describe("MCP tools", () => {
     });
   });
 
+  it("ignores an unknown cuisine like Chaat, matches Indian substrings, and keeps South Indian narrow", async () => {
+    const token = await mkUser("nonveg");
+    await withClient(token, async (client) => {
+      const chaat = await call(client, "search_restaurants", { cuisine: "Chaat", limit: 5 });
+      expect(chaat.restaurants.length).toBeGreaterThan(0);
+
+      const indian = await call(client, "search_restaurants", { cuisine: "Indian", limit: 10 });
+      const cuisines = new Set(indian.restaurants.map((r: any) => r.cuisine));
+      expect(cuisines.has("North Indian")).toBe(true);
+      expect(cuisines.has("South Indian")).toBe(true);
+
+      const south = await call(client, "search_restaurants", { cuisine: "South Indian", limit: 10 });
+      expect(south.restaurants.length).toBeGreaterThan(0);
+      expect(south.restaurants.every((r: any) => r.cuisine === "South Indian")).toBe(true);
+    });
+  });
+
   it("runs the full flow: search, menu, add, view, preview, place, track, cancel", async () => {
     const token = await mkUser();
     await withClient(token, async (client) => {

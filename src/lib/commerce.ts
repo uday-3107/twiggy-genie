@@ -24,7 +24,19 @@ export async function searchRestaurants(u: User, f: SearchFilters = {}) {
   const w: string[] = [];
   const add = (v: any) => (p.push(v), `$${p.length}`);
   w.push(`r.city ILIKE ${add(f.city ?? u.city)}`);
-  if (f.cuisine) w.push(`r.cuisine ILIKE ${add(f.cuisine)}`);
+  const cuisine = f.cuisine?.trim();
+  if (cuisine) {
+    // Ignore a cuisine filter (like "Chaat" from the name "Chaat Hub 1") unless it
+    // matches a real cuisine in the data. This prevents a false empty result.
+    const cuisineRows = (await q("SELECT DISTINCT cuisine FROM restaurants")) as {
+      cuisine: string | null;
+    }[];
+    const needle = cuisine.toLowerCase();
+    const isKnownCuisine = cuisineRows.some((row) =>
+      String(row.cuisine ?? "").toLowerCase().includes(needle),
+    );
+    if (isKnownCuisine) w.push(`r.cuisine ILIKE ${add(`%${cuisine}%`)}`);
+  }
 
   const dishTerms = f.query ? extractDishTerms(f.query) : [];
   const termParams = dishTerms.map((term) => add(`%${term}%`));

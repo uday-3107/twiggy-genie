@@ -249,21 +249,73 @@ function significantWords(text: string): string[] {
     .filter((w) => w.length >= 2 && !GATE_STOPWORDS.has(w));
 }
 
-function previousAssistantText(messages: GateMessage[]): string {
-  let lastUserIndex = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "user") {
-      lastUserIndex = i;
-      break;
-    }
-  }
-  const end = lastUserIndex >= 0 ? lastUserIndex : messages.length;
-  for (let i = end - 1; i >= 0; i--) {
-    if (messages[i].role === "assistant") {
-      return messages[i].content.trim();
-    }
-  }
-  return "";
+function countWords(text: string): number {
+  return text.trim().split(/\s+/).filter(Boolean).length;
+}
+
+function isNegatedAdd(text: string): boolean {
+  return /\b(no|not|don't|do not|wait|cancel|stop|remove|change)\b/i.test(text);
+}
+
+// Short affirmative/add replies used when the previous assistant already offered the dish.
+function hasAddAffirmative(text: string): boolean {
+  const cleaned = text
+    .toLowerCase()
+    .replace(/[’']/g, "'")
+    .replace(/[^a-z\s']/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return false;
+  return /\b(yes|yeah|yep|yup|ok|okay|sure|add|please|fine|confirm|confirmed|haan|go ahead|do it)\b/.test(
+    cleaned,
+  );
+}
+
+// Browse/menu words mean the user is still exploring, so an offered dish must not be added.
+const BROWSE_INTENT =
+  /\b(menu|menus|show|list|see|browse|look|search|find|what|which|how|where|price|prices|options?|recommend|suggest|more)\b/i;
+
+function recentUserTexts(
+  messages: GateMessage[],
+  latestUserMessage: string,
+  max: number,
+): string[] {
+  const texts = messages
+    .filter((message) => message.role === "user")
+    .map((message) => message.content.trim())
+    .filter(Boolean);
+  const latest = latestUserMessage.trim();
+  if (latest && texts[texts.length - 1] !== latest) texts.push(latest);
+  return texts.slice(-max);
+}
+
+function logAddGateBlock(options: {
+  dishId: string;
+  dishName: string;
+  latestUserMessage: string;
+  messages: GateMessage[];
+  knownDishCount: number;
+  reason: "unknown_dish" | "mismatch" | "offer_not_found" | "too_long_or_browse";
+}): void {
+  const assistantMessages = options.messages.filter((message) => message.role === "assistant");
+  const lastAssistant =
+    assistantMessages.length > 0
+      ? assistantMessages[assistantMessages.length - 1].content.trim()
+      : "";
+  // One compact JSON line per block so Vercel logs can explain the next live failure.
+  console.log(
+    JSON.stringify({
+      event: "add_gate_block",
+      dishId: options.dishId,
+      dishName: options.dishName,
+      latestUserMessage: options.latestUserMessage.slice(0, 80),
+      userMsgCount: options.messages.filter((message) => message.role === "user").length,
+      assistantMsgCount: assistantMessages.length,
+      lastAssistantText: lastAssistant.slice(0, 120),
+      knownDishCount: options.knownDishCount,
+      reason: options.reason,
+    }),
+  );
 }
 
 // Guard add_to_cart in /api/chat so only requested or offered known dishes can be added.
@@ -277,6 +329,14 @@ export function gateAddToCart(options: {
   const knownDishes = collectKnownDishes(options.messages, options.turnDishes);
   const dishName = dishId ? knownDishes.get(dishId) : undefined;
   if (!dishName) {
+    logAddGateBlock({
+      dishId,
+      dishName: dishName ?? "",
+      latestUserMessage: options.latestUserMessage,
+      messages: options.messages,
+      knownDishCount: knownDishes.size,
+      reason: "unknown_dish",
+    });
     return {
       allow: false,
       code: "invalid_input",
@@ -286,24 +346,78 @@ export function gateAddToCart(options: {
   }
 
   const text = options.latestUserMessage.trim();
-  const userWords = new Set(significantWords(text));
   const dishWords = significantWords(dishName);
-  if (dishWords.some((w) => userWords.has(w))) {
+
+  // Word-share path: the dish name appears in any of the last 3 user messages.
+  // No length cap here, because "add 2 idli sambar from chaat hub 1" is a valid order.
+  const userWords = new Set(
+    recentUserTexts(options.messages, options.latestUserMessage, 3).flatMap((message) =>
+      significantWords(message),
+    ),
+  );
+  if (dishWords.some((word) => userWords.has(word))) {
     return { allow: true };
   }
 
-  const prevAssistant = previousAssistantText(options.messages).toLowerCase();
-  const offeredInPrevAssistant = prevAssistant.includes(dishName.toLowerCase());
-  if (offeredInPrevAssistant) {
-    const affirmative =
-      isExplicitAffirmative(text) || /\b(sure|please|sounds\s+good)\b/i.test(text);
-    const addIntent = /\b(add|order|get|want|buy|give|i'?ll\s+(?:have|take|get)|put|pack)\b/i.test(text);
-    const refWord = /\b(it|that|this|these|those|them|listed|all|first|second|last|same)\b/i.test(text);
-    if (affirmative || (addIntent && refWord)) {
-      return { allow: true };
-    }
+  // Offered-dish path: the dish was named in one of the last 2 assistant messages.
+  const assistantTexts = options.messages
+    .filter((message) => message.role === "assistant")
+    .map((message) => message.content.trim());
+  const offeredInLastTwo = assistantTexts
+    .slice(-2)
+    .some((message) => message.toLowerCase().includes(dishName.toLowerCase()));
+
+  if (!offeredInLastTwo) {
+    logAddGateBlock({
+      dishId,
+      dishName,
+      latestUserMessage: options.latestUserMessage,
+      messages: options.messages,
+      knownDishCount: knownDishes.size,
+      reason: "offer_not_found",
+    });
+    return {
+      allow: false,
+      code: "invalid_input",
+      message: `Mismatch: ${dishId} (${dishName}) does not match the dish requested in "${text.slice(0, 60)}".`,
+      hint: "Call get_menu first to verify the dish name",
+    };
   }
 
+  // Offered replies must stay short and must not ask to browse the menu first.
+  if (countWords(text) > 6 || BROWSE_INTENT.test(text)) {
+    logAddGateBlock({
+      dishId,
+      dishName,
+      latestUserMessage: options.latestUserMessage,
+      messages: options.messages,
+      knownDishCount: knownDishes.size,
+      reason: "too_long_or_browse",
+    });
+    return {
+      allow: false,
+      code: "invalid_input",
+      message: `Mismatch: ${dishId} (${dishName}) does not match the dish requested in "${text.slice(0, 60)}".`,
+      hint: "Call get_menu first to verify the dish name",
+    };
+  }
+
+  const addIntent = /\b(add|order|get|want|buy|give|i'?ll\s+(?:have|take|get)|put|pack)\b/i.test(text);
+  const refWord = /\b(it|that|this|these|those|them|listed|all|first|second|last|same)\b/i.test(text);
+  const eligible =
+    !isNegatedAdd(text) && (hasAddAffirmative(text) || (addIntent && refWord));
+  if (eligible) {
+    return { allow: true };
+  }
+
+  logAddGateBlock({
+    dishId,
+    dishName,
+    latestUserMessage: options.latestUserMessage,
+    messages: options.messages,
+    knownDishCount: knownDishes.size,
+    reason: "mismatch",
+  });
   return {
     allow: false,
     code: "invalid_input",

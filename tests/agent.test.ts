@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { runAgentLoop } from "../src/lib/agent-loop";
 import {
   ModelBusyError,
@@ -714,5 +714,172 @@ describe("low-token policy helpers", () => {
     });
     expect(second.model).toBe("good-model");
     expect(attempts).toEqual(["missing-model", "good-model", "good-model"]);
+  });
+});
+
+describe("add_to_cart gate transcript replays", () => {
+  const idliDishes = new Map([["D0005", "Idli Sambar"]]);
+
+  it("allows Idli Sambar after order 2 idli, restaurant question, chaat hub 1", () => {
+    const messages: GateMessages = [
+      { role: "user", content: "order 2 idli" },
+      { role: "assistant", content: "Which restaurant would you like to order from?" },
+      { role: "user", content: "chaat hub 1" },
+    ];
+    expect(
+      gateAddToCart({
+        dishId: "D0005",
+        latestUserMessage: "chaat hub 1",
+        messages,
+        turnDishes: idliDishes,
+      }),
+    ).toEqual({ allow: true });
+  });
+
+  it("allows the live offer -> ok add case with an earlier get_menu result", () => {
+    const messages: GateMessages = [
+      { role: "user", content: "order 2 idli" },
+      { role: "assistant", content: "Which restaurant would you like to order from?" },
+      { role: "user", content: "chaat hub 1" },
+      {
+        role: "assistant",
+        content:
+          "I couldn't find a plain “Idli” dish at Chaat Hub 1. The menu has “Idli Sambar” variants. Would you like to order 2 Idli Sambar instead?",
+        toolCalls: [
+          {
+            id: "menu-1",
+            name: "get_menu",
+            args: { restaurant_id: "R001" },
+            result: {
+              restaurant: { id: "R001", name: "Chaat Hub 1" },
+              items: [{ id: "D0005", name: "Idli Sambar", price: 60, safe_for_you: true }],
+            },
+            status: "done",
+            isError: false,
+          },
+        ],
+      },
+      { role: "user", content: "ok add" },
+    ];
+    expect(
+      gateAddToCart({ dishId: "D0005", latestUserMessage: "ok add", messages }),
+    ).toEqual({ allow: true });
+  });
+
+  it("allows Idli Sambar after the assistant offers it and the user says ok add", () => {
+    const messages: GateMessages = [
+      { role: "user", content: "order 2 idli" },
+      { role: "assistant", content: "Would you like to order 2 Idli Sambar?" },
+      { role: "user", content: "ok add" },
+    ];
+    expect(
+      gateAddToCart({
+        dishId: "D0005",
+        latestUserMessage: "ok add",
+        messages,
+        turnDishes: idliDishes,
+      }),
+    ).toEqual({ allow: true });
+  });
+
+  it("blocks a vague i am hungry message", () => {
+    const result = gateAddToCart({
+      dishId: "D0005",
+      latestUserMessage: "i am hungry",
+      messages: [{ role: "user", content: "i am hungry" }],
+      turnDishes: idliDishes,
+    });
+    expect(result).toMatchObject({ allow: false, code: "invalid_input" });
+  });
+
+  it("keeps add the first two working after show the menu", () => {
+    const messages: GateMessages = [
+      { role: "user", content: "show the menu" },
+      {
+        role: "assistant",
+        content: "1. Idli Sambar (Rs 60)\n2. Masala Dosa (Rs 80)\nWhich ones should I add?",
+      },
+      { role: "user", content: "add the first two" },
+    ];
+    expect(
+      gateAddToCart({
+        dishId: "D0005",
+        latestUserMessage: "add the first two",
+        messages,
+        turnDishes: idliDishes,
+      }),
+    ).toEqual({ allow: true });
+  });
+
+  it("does not allow add masala dosa to add a different dish id", () => {
+    const result = gateAddToCart({
+      dishId: "D0005",
+      latestUserMessage: "add masala dosa",
+      messages: [{ role: "user", content: "add masala dosa" }],
+      turnDishes: new Map([
+        ["D0005", "Idli Sambar"],
+        ["D0002", "Masala Dosa"],
+      ]),
+    });
+    expect(result).toMatchObject({ allow: false, code: "invalid_input" });
+  });
+
+  it("keeps the word-share path uncapped for long messages", () => {
+    expect(
+      gateAddToCart({
+        dishId: "D0005",
+        latestUserMessage: "add 2 idli sambar from chaat hub 1",
+        messages: [{ role: "user", content: "add 2 idli sambar from chaat hub 1" }],
+        turnDishes: idliDishes,
+      }),
+    ).toEqual({ allow: true });
+  });
+
+  it("blocks the offered-dish path for long or menu-browsing replies", () => {
+    const offer: GateMessages = [
+      { role: "assistant", content: "Would you like to order 2 Idli Sambar?" },
+    ];
+    for (const reply of [
+      "ok, show me the menu",
+      "ok sure please go ahead and add it to my cart",
+    ]) {
+      const result = gateAddToCart({
+        dishId: "D0005",
+        latestUserMessage: reply,
+        messages: [...offer, { role: "user", content: reply }],
+        turnDishes: idliDishes,
+      });
+      expect(result).toMatchObject({ allow: false, code: "invalid_input" });
+    }
+  });
+
+  it("logs one JSON add_gate_block line with diagnostic counts", () => {
+    const spy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const messages: GateMessages = [
+        { role: "assistant", content: "Would you like to order 2 Idli Sambar?" },
+        { role: "user", content: "ok, show me the menu" },
+      ];
+      gateAddToCart({
+        dishId: "D0005",
+        latestUserMessage: "ok, show me the menu",
+        messages,
+        turnDishes: idliDishes,
+      });
+      expect(spy).toHaveBeenCalledTimes(1);
+      const line = String(spy.mock.calls[0][0]);
+      expect(line).not.toContain("\n");
+      expect(JSON.parse(line)).toMatchObject({
+        event: "add_gate_block",
+        dishId: "D0005",
+        dishName: "Idli Sambar",
+        userMsgCount: 1,
+        assistantMsgCount: 1,
+        knownDishCount: 1,
+        reason: "too_long_or_browse",
+      });
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
