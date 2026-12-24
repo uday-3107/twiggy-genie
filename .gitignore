@@ -31,6 +31,9 @@ yarn-error.log*
 coverage/
 .vitest/
 
+# eval run artifacts (force-add a chosen summary if needed)
+eval/results/
+
 # deployment
 .vercel/
 
