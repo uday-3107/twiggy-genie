@@ -2,7 +2,7 @@
 
 Order food from any AI assistant over MCP. A food-ordering backend (restaurants, menus, carts, orders), an authenticated MCP server that exposes it as tools, and a chat app (Genie) that uses those tools. Allergen, diet and spend rules are enforced in code, so a misbehaving model or a prompt-injected restaurant description cannot break them.
 
-**Status:** Days 1 to 5 built; Day 6 evals pending. Day 5 and M1 auth/address changes are verified local only; live URL is on Day 4. See `phases.md`.
+**Status:** Days 1 to 5 built and live; Day 6 evals in progress. See `phases.md`.
 
 **Live demo:** https://twiggy-genie-five-pi.vercel.app/
 
@@ -16,7 +16,7 @@ Order food from any AI assistant over MCP. A food-ordering backend (restaurants,
 - Status simulator derives `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` from `placed_at`; no worker.
 - MCP server at `/mcp`: stateless Streamable HTTP, JSON responses, bearer auth, 9 zod-typed tools. Every tool calls the same services and guardrails as the REST API, and schema validation failures return the same structured JSON errors.
 - Profile `PATCH` preserves omitted fields (including allergens), rejects unknown allergens, and supports plain-text `address` (max 200, no control chars) and paired `lat`/`lng` via REST only.
-- Genie chat UI & agent (local only): streaming `/api/chat`, per-step Groq model fallback (`GROQ_MODELS`), chat-only `place_order`/`add_to_cart`/duplicate guards, login/signup toggle, per-item `Remove` and `Clear cart`, and active order tracking.
+- Genie chat UI & agent: streaming `/api/chat`, per-step Groq model fallback (`GROQ_MODELS`), chat-only `place_order`/`add_to_cart`/duplicate guards, login/signup toggle, per-item `Remove` and `Clear cart`, and active order tracking.
 
 ## Tech stack
 | Tech | Role |
@@ -111,7 +111,7 @@ curl -s -X POST localhost:3000/api/eval/token \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 # {"token":"tw_..."}
 ```
-Signup and login (local only):
+Signup and login:
 ```
 curl -s -X POST localhost:3000/api/auth/signup \
   -H "content-type: application/json" \
@@ -197,18 +197,19 @@ More in `DECISIONS.md`.
 
 ## Testing
 ```
-npm test          # 83 tests: safety/ETA, cart, orders, simulator, MCP, guardrails, agent (local only)
+npm test          # 93 tests: safety/ETA, cart, orders, simulator, MCP, guardrails, agent
 npx tsc --noEmit  # type check
-npm run build     # production build (local only)
+npm run build     # production build
 ```
 Eval script (`scripts/eval.ts`): *coming on Day 6*.
 
 ## Limitations
-- Small fallback models sometimes pick wrong dish ids or describe errors loosely.
-- Groq free-tier daily quota is the main constraint (`gpt-oss-120b` hits 100 RPD quickly).
+- Small fallback models can mis-map dish ids (the server blocks unsafe ones) and describe errors loosely.
+- Groq free-tier daily limits (`gpt-oss-120b` hits 100 RPD quickly).
 - Menus show at most 20 dishes to the model at once.
 - Ambiguous `"make it N"` picks one item.
-- Day 5 and M1 auth/address changes are verified local only; live URL is still on Day 4.
+- Chat gates are heuristic and live only in `/api/chat`.
+- Blocked-add log lines contain the first 80 characters of the user's message.
 - The confirmation is consumed just before the order row is inserted; if that insert fails, the user must preview again. No double orders are possible (see `DECISIONS.md`).
 - Dataset quirks: `spice_level` includes 0 (README says 1 to 5); sample intent 6 names "Spice House 7", which matches no restaurant exactly.
 - Distance uses straight-line km at a fixed speed, not real routing.
