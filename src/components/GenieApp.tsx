@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import ChatPanel from "./ChatPanel";
 import Onboarding from "./Onboarding";
 import SidePanel from "./SidePanel";
+import { applyAssistantText } from "@/lib/chat-types";
 import type {
   CartState,
   ChatEvent,
@@ -277,7 +278,7 @@ export default function GenieApp() {
         setMessages((current) =>
           current.map((message) =>
             message.id === assistantId
-              ? { ...message, content: message.content + event.delta }
+              ? { ...message, content: applyAssistantText(message.content, event) }
               : message,
           ),
         );

@@ -24,6 +24,7 @@ import {
   compactCartForPrompt,
   compactToolResult,
   formatStateToolSummary,
+  guardFinalReply,
   MAX_HISTORY_TURNS,
   previousAssistantWasInterrupted,
   trimHistory,
@@ -153,6 +154,18 @@ export async function POST(req: Request) {
     role: message.role,
     content: message.content,
   }));
+  // Grounding data for the no-tool reply guard. The client keeps the full
+  // conversation it sent, including each tool result and assistant reply.
+  const historyToolResults: unknown[] = [];
+  const historyAssistantMessages: string[] = [];
+  const historyUserMessages: string[] = [];
+  for (const message of incoming) {
+    if (message.role === "assistant") historyAssistantMessages.push(message.content);
+    if (message.role === "user") historyUserMessages.push(message.content);
+    for (const tool of message.toolCalls ?? []) {
+      if (tool.result !== undefined) historyToolResults.push(tool.result);
+    }
+  }
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
@@ -224,6 +237,9 @@ export async function POST(req: Request) {
 
           let toolSeq = 0;
           let attemptHasOutput = false;
+          let turnToolCalls = 0;
+          let turnHadToolCalls = false;
+          const turnToolResults: unknown[] = [];
           const addAttempts = new Set<string>();
           const turnDishes = new Map<string, string>();
 
@@ -234,6 +250,8 @@ export async function POST(req: Request) {
               inputSchema: jsonSchema<Record<string, unknown>>(def.inputSchema as JSONSchema7),
               execute: async (args, options) => {
                 attemptHasOutput = true;
+                turnToolCalls += 1;
+                turnHadToolCalls = true;
                 const toolId = options?.toolCallId || `call_${++toolSeq}`;
                 const toolArgs: Record<string, unknown> = isRecord(args) ? args : {};
                 send({ type: "tool-call", id: toolId, name: def.name, args: toolArgs });
@@ -309,6 +327,7 @@ export async function POST(req: Request) {
 
                 const result = await connection.call(def.name, toolArgs);
                 const resultData = result.data;
+                turnToolResults.push(resultData);
                 send({
                   type: "tool-result",
                   id: toolId,
@@ -386,7 +405,7 @@ export async function POST(req: Request) {
                   send({ type: "cart", cart: freshCart.data as unknown as CartState });
                 }
 
-                return compactToolResult(def.name, resultData, latestUserMessage);
+                return compactToolResult(def.name, resultData, latestUserMessage, toolArgs);
               },
             });
           }
@@ -403,6 +422,7 @@ export async function POST(req: Request) {
             step: number;
           }) => {
             attemptHasOutput = false;
+            let stepText = "";
             try {
               const result = streamText({
                 model: groq(modelId),
@@ -424,12 +444,14 @@ export async function POST(req: Request) {
                 if (part.type === "text-delta") {
                   if (part.text) {
                     attemptHasOutput = true;
+                    stepText += part.text;
                     send({ type: "text", delta: part.text });
                   }
                   continue;
                 }
                 if (part.type === "tool-call") {
                   attemptHasOutput = true;
+                  turnHadToolCalls = true;
                   continue;
                 }
                 if (part.type === "error") {
@@ -439,10 +461,36 @@ export async function POST(req: Request) {
 
               const stepResults = await result.steps;
               const responseMessages = await result.responseMessages;
+              const hasToolCalls = (stepResults[0]?.toolCalls.length ?? 0) > 0;
+              if (hasToolCalls) turnHadToolCalls = true;
+              // Only check a terminal reply from a turn that used no tools at all.
+              if (!hasToolCalls && turnToolCalls === 0 && !turnHadToolCalls) {
+                const guard = guardFinalReply({
+                  reply: stepText,
+                  turnToolCalls,
+                  toolResults: [...historyToolResults, ...turnToolResults],
+                  assistantMessages: historyAssistantMessages,
+                  userMessages: historyUserMessages,
+                  profileBudget: user.budget,
+                });
+                if (guard.replaced) {
+                  console.log(
+                    JSON.stringify({
+                      event: "reply_guard_replaced",
+                      reason: guard.reason,
+                      candidates: guard.candidates.slice(0, 3),
+                      turnToolCalls,
+                    }),
+                  );
+                  // The UI replaces the streamed content so its saved history
+                  // stores the safe reply, not the rejected one.
+                  send({ type: "text", delta: guard.reply, replace: true });
+                }
+              }
               return {
                 responseMessages,
                 usage: normalizeUsage(await result.usage),
-                hasToolCalls: (stepResults[0]?.toolCalls.length ?? 0) > 0,
+                hasToolCalls,
               };
             } catch (error) {
               if (attemptHasOutput) {

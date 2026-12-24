@@ -175,7 +175,7 @@ export function buildMcpServer(user: User) {
     "search_restaurants",
     {
       description:
-        "Search restaurants by name, cuisine, city, price band, rating, open status or ETA. Results are already filtered for the user's diet and allergens. If nothing matches, return the empty list and hint; never invent a restaurant.",
+        "Search restaurants by name, cuisine, city, price band, rating, open status or ETA. The query field is a restaurant or dish name only, never meal words. Results are already filtered for the user's diet and allergens. If nothing matches, return the empty list and hint; never invent a restaurant.",
       inputSchema: S.SearchIn,
       outputSchema: S.SearchOut,
     },

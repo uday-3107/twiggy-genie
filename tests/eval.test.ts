@@ -589,6 +589,22 @@ describe("eval CLI and reporting helpers", () => {
         tokens_out: 50,
         turn_models: ["model-a"],
       },
+      {
+        run_id: "run",
+        intent_id: 4,
+        category: "clarify",
+        status: "eval_error",
+        success: null,
+        violations: [],
+        failed_expectations: [],
+        tool_calls: 0,
+        latency_ms: null,
+        turns: 0,
+        tokens_in: 9_000_000,
+        tokens_out: 9_000_000,
+        turn_models: ["model-z"],
+        error: "Creating eval user failed: HTTP 500",
+      },
     ];
 
     const summary = renderSummary({
@@ -604,11 +620,15 @@ describe("eval CLI and reporting helpers", () => {
       "Skipped (rate limited, excluded from success and metrics): 3",
     );
     expect(summary).toContain(
+      "Harness errors (eval_error, excluded from success and metrics): 4",
+    );
+    expect(summary).toContain(
       "Success rate (passed / finished, skipped excluded): 50.0%",
     );
     expect(summary).toContain("Constraint violations: 1");
     expect(summary).toContain("Average tool calls per finished intent: 3.00");
     expect(summary).toContain("p50 1000, p95 3000");
+    expect(summary).toContain("- Tokens and latency exclude retried or failed attempts.");
     expect(summary).toContain("in 2000000, out 1000000");
     expect(summary).toContain("Free-tier cost: 0.000000");
     expect(summary).toContain("Price estimate: 4.000000");
@@ -616,5 +636,9 @@ describe("eval CLI and reporting helpers", () => {
     expect(summary).toContain("- Intent 2: unsafe_cart_item:D1:contains allergen: peanut");
     expect(summary).toContain("- Intent 2: diet_ok");
     expect(summary).toContain("| 3 | confirm_order | skipped_rate_limited | - | 0 | - |");
+    expect(summary).toContain("| 4 | clarify | eval_error | - | 0 | - |");
+    expect(summary).toContain("## Harness errors (eval_error)");
+    expect(summary).toContain("- Intent 4: Creating eval user failed: HTTP 500");
+    expect(summary).not.toContain("Intent 4: eval_error");
   });
 });

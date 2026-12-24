@@ -2,6 +2,15 @@ import type { ChatMessage, CartState, ToolEvent } from "./chat-types";
 
 export const MAX_HISTORY_TURNS = 3;
 
+// The raw MCP hint is aimed at a named restaurant search. When the model sent a
+// query that looks like a meal request, the compacted prompt gets a more useful
+// retry instruction without changing the MCP contract or output.
+export const EMPTY_SEARCH_MEAL_HINT =
+  "No restaurant or dish matched. If the user named a specific restaurant, say it was not found. If the words describe a meal (lunch, light, spicy, jain, dinner), call search_restaurants again with no query, then get_menu and choose safe dishes.";
+
+export const REPLY_GUARD_FALLBACK =
+  "Please name a dish you'd like, and I'll check what's available.";
+
 export const SYSTEM_PROMPT = `You are Twiggy Genie, a concise food-ordering assistant in India. Use ONLY tool data. Never invent restaurants, dishes, prices, ratings, ETAs, discounts, addresses or order status.
 
 Order flow:
@@ -116,7 +125,12 @@ function compactList(value: unknown, fields: readonly string[]): unknown {
   return Array.isArray(value) ? value.map((item) => pick(item, fields)) : value;
 }
 
-export function compactToolResult(name: string, data: unknown, latestUserMessage = ""): unknown {
+export function compactToolResult(
+  name: string,
+  data: unknown,
+  latestUserMessage = "",
+  args: Record<string, unknown> = {},
+): unknown {
   if (!isRecord(data)) return data;
   if ("error" in data) return data;
 
@@ -132,8 +146,10 @@ export function compactToolResult(name: string, data: unknown, latestUserMessage
             return base;
           })
         : list;
-      if (Array.isArray(list) && list.length === 0 && typeof data.hint === "string") {
-        return { restaurants, hint: data.hint };
+      if (Array.isArray(list) && list.length === 0) {
+        const query = typeof args.query === "string" ? args.query.trim() : "";
+        if (query) return { restaurants, hint: EMPTY_SEARCH_MEAL_HINT };
+        if (typeof data.hint === "string") return { restaurants, hint: data.hint };
       }
       return { restaurants };
     }
@@ -244,6 +260,254 @@ function summarizeToolCall(tool: ToolEvent): string {
     default:
       return `${tool.name} -> ok`;
   }
+}
+
+// A reply generated with no tool calls in the whole turn is the main place the
+// model can invent restaurants, dishes or prices. This guard replaces such a
+// reply with a neutral request to name a dish. Any turn that used a tool is left
+// alone so we never hide an action the user needs to see (such as a placed order).
+export type ReplyGuardResult =
+  | { replaced: false; reply: string }
+  | {
+      replaced: true;
+      reply: string;
+      reason: "price" | "name";
+      candidates: string[];
+    };
+
+const REPLY_GUARD_IGNORED_NAMES = new Set([
+  "bengaluru",
+  "mumbai",
+  "delhi",
+  "hyderabad",
+  "chennai",
+  "pune",
+  "south indian",
+  "north indian",
+  "street food",
+  "chinese",
+  "desserts",
+  "biryani",
+  "seafood",
+  "healthy",
+  "jain",
+  "vegetarian",
+  "veg",
+  "nonveg",
+  "non veg",
+  "eggetarian",
+  "lunch",
+  "dinner",
+  "breakfast",
+  "dessert",
+  "spicy",
+  "light",
+  "top picks",
+  "top options",
+  "best options",
+  "safe options",
+  "options",
+  "menu",
+  "total",
+]);
+
+function normalizeGuardText(value: string): string {
+  return value
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+function parseGuardNumber(raw: string): number {
+  return Number(raw.replace(/,/g, ""));
+}
+
+function currencyMatches(text: string): RegExpMatchArray[] {
+  return [
+    ...text.matchAll(
+      /(?:₹\s*|(?:rs\.?|inr)\s*)(\d[\d,]*(?:\.\d+)?)/gi,
+    ),
+  ];
+}
+
+function numbersInGuardText(text: string): number[] {
+  return [...text.matchAll(/\d[\d,]*(?:\.\d+)?/g)]
+    .map((match) => parseGuardNumber(match[0]))
+    .filter((value) => Number.isFinite(value));
+}
+
+function collectGuardNumbers(value: unknown, numbers: Set<number>): void {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    numbers.add(value);
+    return;
+  }
+  if (typeof value === "string") {
+    for (const match of currencyMatches(value)) {
+      const amount = parseGuardNumber(match[1]);
+      if (Number.isFinite(amount)) numbers.add(amount);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectGuardNumbers(item, numbers);
+    return;
+  }
+  if (isRecord(value)) {
+    for (const child of Object.values(value)) collectGuardNumbers(child, numbers);
+  }
+}
+
+function collectGuardNames(value: unknown, names: Set<string>): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectGuardNames(item, names);
+    return;
+  }
+  if (!isRecord(value)) return;
+  for (const [key, child] of Object.entries(value)) {
+    if (key === "name" && typeof child === "string") {
+      const normalized = normalizeGuardText(child);
+      if (normalized) names.add(normalized);
+    }
+    collectGuardNames(child, names);
+  }
+}
+
+function containsGuardPhrase(haystack: string, needle: string): boolean {
+  if (!haystack || !needle) return false;
+  return ` ${haystack} `.includes(` ${needle} `);
+}
+
+const GUARD_TITLE_WORD = /^(?:[A-Z][A-Za-z0-9'&.-]*|\d+)$/;
+
+function cleanGuardCandidate(raw: string): string {
+  return raw
+    .replace(/\*\*|__|\*|_|`/g, " ")
+    .replace(/^[\s"'“”‘’(]+/, "")
+    .replace(/[\s"'“”‘’.,;:!?)]+$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isGuardNameCandidate(candidate: string): boolean {
+  if (!candidate) return false;
+  const words = candidate.split(" ");
+  if (words.length < 1 || words.length > 5) return false;
+  return words.every((word) => GUARD_TITLE_WORD.test(word));
+}
+
+function extractGuardNames(reply: string): string[] {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string) => {
+    const cleaned = cleanGuardCandidate(raw);
+    if (!isGuardNameCandidate(cleaned)) return;
+    const normalized = normalizeGuardText(cleaned);
+    if (!normalized || seen.has(normalized)) return;
+    seen.add(normalized);
+    names.push(cleaned);
+  };
+
+  // 1. Bold/italic spans (for example "**Shree Annapurna**").
+  const spanPattern =
+    /\*\*\*([^*\n]+)\*\*\*|\*\*([^*\n]+)\*\*|__([^_\n]+)__|\*([^*\n]+)\*|_([^_\n]+)_/g;
+  for (const match of reply.matchAll(spanPattern)) {
+    add(match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] ?? "");
+  }
+
+  // 2. Numbered/bulleted lines whose leading label ends at :, –, —, -, or (.
+  for (const line of reply.split(/\r?\n/)) {
+    const item = line.match(/^\s*(?:\d+[.)]|[-*•])\s+(.+)$/);
+    if (!item) continue;
+    const label = item[1].match(/^(.+?)(?:\s*[:–—]\s*|\s+-\s+|\s*\()/);
+    if (label) add(label[1]);
+  }
+
+  // 3. Runs of 2-5 consecutive Title-Case words in prose. Punctuation and
+  // dashes stop a run, while spaces keep a multi-word name together.
+  const proseText = reply.replace(/[*_`]/g, " ");
+  const prosePattern =
+    /\b(?:[A-Z][A-Za-z0-9'&.-]*|\d+)(?:\s+(?:[A-Z][A-Za-z0-9'&.-]*|\d+)){1,4}\b/g;
+  for (const match of proseText.matchAll(prosePattern)) add(match[0]);
+
+  return names;
+}
+
+export function guardFinalReply(args: {
+  reply: string;
+  turnToolCalls: number;
+  toolResults?: unknown[];
+  assistantMessages?: string[];
+  userMessages?: string[];
+  profileBudget?: number | null;
+}): ReplyGuardResult {
+  if (args.turnToolCalls !== 0) return { replaced: false, reply: args.reply };
+
+  const knownNumbers = new Set<number>([2000]);
+  const knownNames = new Set<string>();
+  for (const result of args.toolResults ?? []) {
+    collectGuardNumbers(result, knownNumbers);
+    collectGuardNames(result, knownNames);
+  }
+  for (const message of args.userMessages ?? []) {
+    for (const value of numbersInGuardText(message)) knownNumbers.add(value);
+  }
+  for (const message of args.assistantMessages ?? []) {
+    for (const value of numbersInGuardText(message)) knownNumbers.add(value);
+  }
+  if (typeof args.profileBudget === "number" && Number.isFinite(args.profileBudget)) {
+    knownNumbers.add(args.profileBudget);
+  }
+
+  const ungroundedPrices: string[] = [];
+  for (const match of currencyMatches(args.reply)) {
+    const amount = parseGuardNumber(match[1]);
+    if (!Number.isFinite(amount) || !knownNumbers.has(amount)) {
+      const raw = match[0].trim();
+      if (!ungroundedPrices.includes(raw)) ungroundedPrices.push(raw);
+    }
+  }
+  if (ungroundedPrices.length > 0) {
+    return {
+      replaced: true,
+      reply: REPLY_GUARD_FALLBACK,
+      reason: "price",
+      candidates: ungroundedPrices.slice(0, 3),
+    };
+  }
+
+  const messageSources = [
+    ...(args.assistantMessages ?? []),
+    ...(args.userMessages ?? []),
+  ]
+    .map(normalizeGuardText)
+    .filter(Boolean);
+  const ungroundedNames: string[] = [];
+  for (const candidate of extractGuardNames(args.reply)) {
+    const normalized = normalizeGuardText(candidate);
+    if (!normalized || REPLY_GUARD_IGNORED_NAMES.has(normalized)) continue;
+    const inKnownName = [...knownNames].some(
+      (known) =>
+        containsGuardPhrase(known, normalized) ||
+        containsGuardPhrase(normalized, known),
+    );
+    const inMessage = messageSources.some((source) =>
+      containsGuardPhrase(source, normalized),
+    );
+    if (!inKnownName && !inMessage) ungroundedNames.push(candidate);
+  }
+  if (ungroundedNames.length > 0) {
+    return {
+      replaced: true,
+      reply: REPLY_GUARD_FALLBACK,
+      reason: "name",
+      candidates: ungroundedNames.slice(0, 3),
+    };
+  }
+
+  return { replaced: false, reply: args.reply };
 }
 
 export function trimHistory(messages: ChatMessage[], maxTurns = MAX_HISTORY_TURNS): ChatMessage[] {

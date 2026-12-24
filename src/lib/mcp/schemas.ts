@@ -6,7 +6,7 @@ const Query = z.string().trim().min(1).max(MAX_QUERY);
 
 // Inputs are deliberately small: the model sends ids and filters, never a user id.
 export const SearchIn = z.object({
-  query: Query.optional().describe("Restaurant name, cuisine or dish name to match"),
+  query: Query.optional().describe("Restaurant or dish name only, never meal words"),
   city: z.string().trim().min(1).max(MAX_CITY).optional().describe("City; defaults to the user's city"),
   cuisine: z.string().trim().min(1).max(MAX_CUISINE).optional(),
   open_only: z.boolean().optional(),

@@ -12,8 +12,11 @@ import {
 import {
   addToCartKey,
   compactToolResult,
+  EMPTY_SEARCH_MEAL_HINT,
   formatStateToolSummary,
+  guardFinalReply,
   previousAssistantWasInterrupted,
+  REPLY_GUARD_FALLBACK,
   SYSTEM_PROMPT,
   trimHistory,
 } from "../src/lib/agent-policy";
@@ -24,7 +27,7 @@ import {
   isExplicitAffirmative,
 } from "../src/lib/confirmation-gate";
 import { MODEL_UNAVAILABLE_COOLDOWN_MS } from "../src/lib/llm";
-import type { ChatMessage } from "../src/lib/chat-types";
+import { applyAssistantText, type ChatMessage } from "../src/lib/chat-types";
 
 type GateMessages = Parameters<typeof gatePlaceOrder>[0]["messages"];
 
@@ -569,6 +572,36 @@ describe("low-token policy helpers", () => {
     expect(menu.dishes[0]).not.toHaveProperty("violations");
   });
 
+  it("uses the meal retry hint only for a compacted empty search with a query", () => {
+    const raw = {
+      restaurants: [],
+      hint: "No restaurant matched. Try another name or cuisine; do not invent one.",
+    };
+    expect(
+      compactToolResult("search_restaurants", raw, "get me a light jain lunch", {
+        query: "light lunch",
+      }),
+    ).toEqual({ restaurants: [], hint: EMPTY_SEARCH_MEAL_HINT });
+    expect(
+      compactToolResult("search_restaurants", raw, "get me a light jain lunch", {}),
+    ).toEqual(raw);
+    expect(
+      compactToolResult("search_restaurants", raw, "get me a light jain lunch", {
+        query: "   ",
+      }),
+    ).toEqual(raw);
+
+    const nonEmpty = compactToolResult(
+      "search_restaurants",
+      { restaurants: [{ id: "R1", name: "Chaat Hub", rating: 4.4 }], hint: "ignored" },
+      "dosa",
+      { query: "dosa" },
+    );
+    expect(nonEmpty).toEqual({
+      restaurants: [{ id: "R1", name: "Chaat Hub", rating: 4.4 }],
+    });
+  });
+
   it("normalizes add_to_cart keys for duplicate detection", () => {
     expect(addToCartKey({ dish_id: "D1" })).toBe("D1:1");
     expect(addToCartKey({ dish_id: " D1 ", qty: 1 })).toBe("D1:1");
@@ -623,6 +656,138 @@ describe("low-token policy helpers", () => {
       });
       expect(allowed).toEqual({ allow: true });
     }
+  });
+
+  it("replaces the intent 2 no-tool reply that invented three restaurants", () => {
+    const result = guardFinalReply({
+      reply:
+        "I found a few safe Jain options in Mumbai. Here are the top picks:\n\n1. **Shree Annapurna** – South Indian, 4.6★, ₹₹, ~25 min\n2. **Veggie Delight** – North Indian, 4.4★, ₹, ~20 min\n3. **Green Bowl** – Healthy, 4.3★, ₹₹, ~30 min\n\nWhich one would you like me to pull the menu for?",
+      turnToolCalls: 0,
+      toolResults: [
+        {
+          restaurants: [],
+          hint: "No restaurant matched. Try another name or cuisine; do not invent one.",
+        },
+        {
+          restaurants: [],
+          hint: "No restaurant matched. Try another name or cuisine; do not invent one.",
+        },
+      ],
+      assistantMessages: [
+        "I couldn’t find any open restaurants in Mumbai matching “light lunch”. Could you suggest a specific cuisine or dish you’d like?",
+      ],
+      userMessages: [
+        "get me a light jain lunch",
+        "Any restaurant is fine, pick the best safe option.",
+      ],
+      profileBudget: null,
+    });
+
+    expect(result).toEqual({
+      replaced: true,
+      reply: REPLY_GUARD_FALLBACK,
+      reason: "name",
+      candidates: ["Shree Annapurna", "Veggie Delight", "Green Bowl"],
+    });
+  });
+
+  it("keeps a no-tool reply naming a dish from the previous assistant message", () => {
+    const result = guardFinalReply({
+      reply: "Paneer Tikka is a good choice from that menu.",
+      turnToolCalls: 0,
+      toolResults: [],
+      assistantMessages: [
+        "I recommend Paneer Tikka. Want me to add it?",
+      ],
+      userMessages: ["get me a light jain lunch"],
+      profileBudget: null,
+    });
+
+    expect(result).toEqual({
+      replaced: false,
+      reply: "Paneer Tikka is a good choice from that menu.",
+    });
+  });
+
+  it('keeps a no-tool reply with "₹500 budget" grounded by the profile budget', () => {
+    const result = guardFinalReply({
+      reply: "That fits your ₹500 budget.",
+      turnToolCalls: 0,
+      toolResults: [],
+      assistantMessages: [],
+      userMessages: ["something affordable"],
+      profileBudget: 500,
+    });
+
+    expect(result).toEqual({
+      replaced: false,
+      reply: "That fits your ₹500 budget.",
+    });
+  });
+
+  it("never replaces a turn that called a tool, including a successful place_order", () => {
+    const result = guardFinalReply({
+      reply: "Order placed for Paneer Tikka and a ₹499 surprise.",
+      turnToolCalls: 1,
+      toolResults: [{ order_id: "O1", status: "PLACED", total: 250 }],
+      assistantMessages: [],
+      userMessages: ["order it"],
+      profileBudget: null,
+    });
+
+    expect(result).toEqual({
+      replaced: false,
+      reply: "Order placed for Paneer Tikka and a ₹499 surprise.",
+    });
+  });
+
+  it('keeps "**Total**" in a no-tool reply unchanged', () => {
+    const result = guardFinalReply({
+      reply: "**Total**: ₹2,000",
+      turnToolCalls: 0,
+      toolResults: [],
+      assistantMessages: [],
+      userMessages: ["what is the total?"],
+      profileBudget: null,
+    });
+
+    expect(result).toEqual({
+      replaced: false,
+      reply: "**Total**: ₹2,000",
+    });
+  });
+
+  it("replaces an ungrounded rupee price in a no-tool reply", () => {
+    const result = guardFinalReply({
+      reply: "That will be ₹499 with free delivery.",
+      turnToolCalls: 0,
+      toolResults: [],
+      assistantMessages: [],
+      userMessages: ["something cheap"],
+      profileBudget: null,
+    });
+
+    expect(result).toEqual({
+      replaced: true,
+      reply: REPLY_GUARD_FALLBACK,
+      reason: "price",
+      candidates: ["₹499"],
+    });
+  });
+
+  it("stores a reply-guard replacement instead of the original streamed text", () => {
+    let content = applyAssistantText("", {
+      delta: "I found a few safe Jain options",
+    });
+    content = applyAssistantText(content, {
+      delta: REPLY_GUARD_FALLBACK,
+      replace: true,
+    });
+    expect(content).toBe(REPLY_GUARD_FALLBACK);
+    expect(content).not.toContain("safe Jain options");
+    expect(applyAssistantText(content, { delta: " Thanks." })).toBe(
+      `${REPLY_GUARD_FALLBACK} Thanks.`,
+    );
   });
 
   it("formats deterministic fallback summaries for state-changing tools", () => {

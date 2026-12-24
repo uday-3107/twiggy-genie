@@ -159,7 +159,9 @@ describe("MCP tools", () => {
     await withClient(token, async (client) => {
       const result = await call(client, "search_restaurants", { query: "Spice House 7" });
       expect(result.restaurants).toEqual([]);
-      expect(result.hint).toBeTruthy();
+      expect(result.hint).toBe(
+        "No restaurant matched. Try another name or cuisine; do not invent one.",
+      );
     });
   });
 

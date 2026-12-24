@@ -103,8 +103,17 @@ export type ApiError = {
   hint?: string;
 };
 
+// Apply one streamed text event. A replace event swaps the assistant text
+// (used when the server rejects an ungrounded reply) instead of appending.
+export function applyAssistantText(
+  current: string,
+  event: { delta: string; replace?: boolean },
+): string {
+  return event.replace === true ? event.delta : current + event.delta;
+}
+
 export type ChatEvent =
-  | { type: "text"; delta: string }
+  | { type: "text"; delta: string; replace?: boolean }
   | { type: "tool-call"; id: string; name: string; args: unknown }
   | {
       type: "tool-result";

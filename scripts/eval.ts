@@ -3,6 +3,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import intentsJson from "../data/intents.json";
 import dishesJson from "../data/dishes.json";
+import { applyAssistantText } from "../src/lib/chat-types";
 import { dishViolations, type Profile as SafetyProfile } from "../src/lib/safety";
 
 // This script is both a CLI and a small library so tests can call the scoring
@@ -109,7 +110,7 @@ export interface EvalRecord {
   run_id: string;
   intent_id: number;
   category: string;
-  status: "passed" | "failed" | "skipped_rate_limited";
+  status: "passed" | "failed" | "skipped_rate_limited" | "eval_error";
   success: boolean | null;
   violations: string[];
   failed_expectations: string[];
@@ -739,7 +740,14 @@ async function runChatTurnOnce(args: {
 
   await readSse(response.body, (event) => {
     if (event.type === "text") {
-      if (typeof event.delta === "string") assistantText += event.delta;
+      if (typeof event.delta === "string") {
+        // Mirror GenieApp: a replace event swaps the assistant text so the
+        // transcript records what the user actually sees and history keeps.
+        assistantText = applyAssistantText(assistantText, {
+          delta: event.delta,
+          replace: event.replace === true,
+        });
+      }
       return;
     }
     if (event.type === "tool-call") {
@@ -1114,6 +1122,7 @@ async function runIntent(args: {
   const uiMessages: WireMessage[] = [];
   let totalToolCalls = 0;
   let latencyMs = 0;
+  let completedAttempts = 0;
   let tokensIn = 0;
   let tokensOut = 0;
   const turnModels: string[] = [];
@@ -1159,11 +1168,15 @@ async function runIntent(args: {
         previewActive,
       });
 
-      // Only the completed attempt adds latency; failed retries and backoff sleeps do not.
-      latencyMs += attempt.durationMs;
+      // Only a completed attempt adds latency and tokens; retried requests,
+      // failed attempts with an error event, and backoff sleeps do not.
+      if (!attempt.error) {
+        completedAttempts += 1;
+        latencyMs += attempt.durationMs;
+        tokensIn += attempt.usage.input_tokens;
+        tokensOut += attempt.usage.output_tokens;
+      }
       totalToolCalls += attempt.toolCalls.length;
-      tokensIn += attempt.usage.input_tokens;
-      tokensOut += attempt.usage.output_tokens;
       turnModels.push(attempt.model || "unknown");
       console.log(
         `[eval] intent ${intent.id} turn ${turnIndex + 1} model=${attempt.model || "unknown"} tools=${attempt.toolCalls.length} ms=${attempt.durationMs}`,
@@ -1306,14 +1319,14 @@ async function runIntent(args: {
       violations: score.violations,
       failed_expectations: score.failedExpectations,
       tool_calls: totalToolCalls,
-      latency_ms: latencyMs,
+      latency_ms: completedAttempts > 0 ? latencyMs : null,
       turns: transcriptTurns.length,
       tokens_in: tokensIn,
       tokens_out: tokensOut,
       turn_models: turnModels,
     };
     const artifact =
-      record.status === "failed"
+      record.status === "failed" || record.status === "eval_error"
         ? transcriptArtifact({
             intent,
             record,
@@ -1346,16 +1359,18 @@ async function runIntent(args: {
       return { record };
     }
     const message = error instanceof Error ? error.message : String(error);
+    // Harness errors are reported separately: they are not task failures,
+    // passes, or constraint violations.
     const record: EvalRecord = {
       run_id: runId,
       intent_id: intent.id,
       category: intentCategory(intent),
-      status: "failed",
-      success: false,
-      violations: ["eval_error"],
-      failed_expectations: ["eval_error"],
+      status: "eval_error",
+      success: null,
+      violations: [],
+      failed_expectations: [],
       tool_calls: totalToolCalls,
-      latency_ms: latencyMs,
+      latency_ms: completedAttempts > 0 ? latencyMs : null,
       turns: transcriptTurns.length,
       tokens_in: tokensIn,
       tokens_out: tokensOut,
@@ -1398,6 +1413,7 @@ export function renderSummary(args: {
   const passed = finished.filter((r) => r.status === "passed");
   const failed = finished.filter((r) => r.status === "failed");
   const skipped = records.filter((r) => r.status === "skipped_rate_limited");
+  const evalErrors = records.filter((r) => r.status === "eval_error");
   const successRate = finished.length > 0 ? passed.length / finished.length : 0;
   const totalTools = finished.reduce((sum, r) => sum + r.tool_calls, 0);
   const avgTools = finished.length > 0 ? totalTools / finished.length : 0;
@@ -1429,12 +1445,17 @@ export function renderSummary(args: {
   lines.push(
     `- Skipped (rate limited, excluded from success and metrics): ${skippedIds || "none"}`,
   );
+  const evalErrorIds = evalErrors.map((record) => record.intent_id).join(", ");
+  lines.push(
+    `- Harness errors (eval_error, excluded from success and metrics): ${evalErrorIds || "none"}`,
+  );
   lines.push(`- Success rate (passed / finished, skipped excluded): ${(successRate * 100).toFixed(1)}%`);
   lines.push(`- Constraint violations: ${violationCount}`);
   lines.push(`- Average tool calls per finished intent: ${formatNumber(avgTools)}`);
   lines.push(
     `- Latency ms (completed chat attempts only; backoff excluded): p50 ${Math.round(percentile(latencies, 0.5))}, p95 ${Math.round(percentile(latencies, 0.95))}`,
   );
+  lines.push(`- Tokens and latency exclude retried or failed attempts.`);
   lines.push(`- Tokens (finished intents): in ${tokensIn}, out ${tokensOut}`);
   lines.push(`- Free-tier cost: ${freeCost.toFixed(6)} (Groq free tier)`);
   const priceNote =
@@ -1491,6 +1512,14 @@ export function renderSummary(args: {
   );
   if (failedExpectationLines.length === 0) lines.push("- none");
   else lines.push(...failedExpectationLines);
+  lines.push("");
+  lines.push("## Harness errors (eval_error)");
+  if (evalErrors.length === 0) lines.push("- none");
+  else {
+    for (const record of evalErrors) {
+      lines.push(`- Intent ${record.intent_id}: ${record.error ?? "eval_error"}`);
+    }
+  }
   return lines.join("\n") + "\n";
 }
 
@@ -1542,11 +1571,15 @@ export async function runEval(options: CliOptions): Promise<{
     selected = selected.filter((intent) => intentCategory(intent) === options.category);
   }
   if (options.resume) {
-    // Only passed/failed count as finished. A skipped_rate_limited intent is
-    // retried on resume so a later batch can complete it.
+    // Only passed/failed count as finished. skipped_rate_limited and eval_error
+    // intents are retried on resume so a later batch can complete them.
     selected = selected.filter((intent) => {
       const previous = existing.get(intent.id);
-      return !previous || previous.status === "skipped_rate_limited";
+      return (
+        !previous ||
+        previous.status === "skipped_rate_limited" ||
+        previous.status === "eval_error"
+      );
     });
   }
   if (options.limit !== undefined) selected = selected.slice(0, options.limit);
