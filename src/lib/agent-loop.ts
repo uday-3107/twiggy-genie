@@ -1,5 +1,6 @@
 import type { ModelMessage } from "ai";
 import type { Usage } from "./chat-types";
+import { EMPTY_REPLY_FALLBACK, emptyReplyRetryInstruction } from "./agent-policy";
 import { parseModels, runWithFallback, type FallbackEvent } from "./llm";
 
 export type AgentStepInfo = {
@@ -14,6 +15,7 @@ export type AgentStepResult = {
   responseMessages: ModelMessage[];
   usage: Usage;
   hasToolCalls: boolean;
+  emptyReplyAfterToolError?: { errorMessage: string };
 };
 
 export type AgentLoopResult = {
@@ -21,7 +23,16 @@ export type AgentLoopResult = {
   model: string;
   requests: number;
   steps: AgentStepInfo[];
+  emptyReplyFallback?: string;
 };
+
+function addUsage(a: Usage, b: Usage): Usage {
+  return {
+    input_tokens: a.input_tokens + b.input_tokens,
+    output_tokens: a.output_tokens + b.output_tokens,
+    total_tokens: a.total_tokens + b.total_tokens,
+  };
+}
 
 export async function runAgentLoop(options: {
   initialMessages: ModelMessage[];
@@ -33,7 +44,13 @@ export async function runAgentLoop(options: {
   signal?: AbortSignal;
   onEvent?: (event: FallbackEvent) => void;
   onStep?: (info: AgentStepInfo) => void;
-  runStep: (input: { model: string; messages: ModelMessage[]; step: number }) => Promise<AgentStepResult>;
+  onEmptyReplyRetry?: () => void;
+  runStep: (input: {
+    model: string;
+    messages: ModelMessage[];
+    step: number;
+    retryInstruction?: string;
+  }) => Promise<AgentStepResult>;
 }): Promise<AgentLoopResult> {
   const models = options.models ?? parseModels();
   const maxSteps = Math.max(1, options.maxSteps ?? 6);
@@ -41,32 +58,67 @@ export async function runAgentLoop(options: {
   let messages = [...options.initialMessages];
   let totalUsage: Usage = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
   let requests = 0;
+  let emptyReplyFallback: string | undefined;
   const steps: AgentStepInfo[] = [];
 
   for (let stepIndex = 0; stepIndex < maxSteps; stepIndex += 1) {
     const stepStartedAt = clock();
-    const outcome = await runWithFallback({
-      models,
-      cooldowns: options.cooldowns,
-      now: options.now,
-      wait: options.wait,
-      signal: options.signal,
-      onEvent: options.onEvent,
-      attempt: (model) => options.runStep({ model, messages, step: stepIndex }),
-    });
-    requests += outcome.requests;
-    const { responseMessages, usage, hasToolCalls } = outcome.value;
-    messages = [...messages, ...responseMessages];
-    totalUsage = {
-      input_tokens: totalUsage.input_tokens + usage.input_tokens,
-      output_tokens: totalUsage.output_tokens + usage.output_tokens,
-      total_tokens: totalUsage.total_tokens + usage.total_tokens,
+    const runStepWithRetry = async () => {
+      let attemptModels = models;
+      let retryInstruction: string | undefined;
+      let retriedEmpty = false;
+      let stepRequests = 0;
+      let stepUsage: Usage = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+      while (true) {
+        const outcome = await runWithFallback({
+          models: attemptModels,
+          cooldowns: options.cooldowns,
+          now: options.now,
+          wait: options.wait,
+          signal: options.signal,
+          onEvent: options.onEvent,
+          attempt: (model) =>
+            options.runStep({
+              model,
+              messages,
+              step: stepIndex,
+              ...(retryInstruction ? { retryInstruction } : {}),
+            }),
+        });
+        stepRequests += outcome.requests;
+        stepUsage = addUsage(stepUsage, outcome.value.usage);
+        const emptyAfterError =
+          !outcome.value.hasToolCalls && outcome.value.emptyReplyAfterToolError !== undefined;
+        if (emptyAfterError && !retriedEmpty) {
+          const currentIndex = models.indexOf(outcome.model);
+          const nextModels = currentIndex >= 0 ? models.slice(currentIndex + 1) : [];
+          if (nextModels.length > 0) {
+            retriedEmpty = true;
+            retryInstruction = emptyReplyRetryInstruction(
+              outcome.value.emptyReplyAfterToolError!.errorMessage,
+            );
+            options.onEmptyReplyRetry?.();
+            attemptModels = nextModels;
+            continue;
+          }
+        }
+        return { outcome, stepRequests, stepUsage };
+      }
     };
+
+    const { outcome, stepRequests, stepUsage } = await runStepWithRetry();
+    requests += stepRequests;
+    const { responseMessages, hasToolCalls } = outcome.value;
+    if (!hasToolCalls && outcome.value.emptyReplyAfterToolError !== undefined) {
+      emptyReplyFallback = EMPTY_REPLY_FALLBACK;
+    }
+    messages = [...messages, ...responseMessages];
+    totalUsage = addUsage(totalUsage, stepUsage);
     const info: AgentStepInfo = {
       step: stepIndex + 1,
       model: outcome.model,
-      usage,
-      requests: outcome.requests,
+      usage: stepUsage,
+      requests: stepRequests,
       latencyMs: Math.max(0, clock() - stepStartedAt),
     };
     steps.push(info);
@@ -79,5 +131,6 @@ export async function runAgentLoop(options: {
     model: steps.at(-1)?.model ?? "",
     requests,
     steps,
+    ...(emptyReplyFallback ? { emptyReplyFallback } : {}),
   };
 }

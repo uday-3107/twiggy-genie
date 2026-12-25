@@ -10,7 +10,15 @@ export const SearchIn = z.object({
   city: z.string().trim().min(1).max(MAX_CITY).optional().describe("City; defaults to the user's city"),
   cuisine: z.string().trim().min(1).max(MAX_CUISINE).optional(),
   open_only: z.boolean().optional(),
-  max_price_band: z.number().int().min(1).max(4).optional(),
+  max_price_band: z
+    .number()
+    .int()
+    .min(1)
+    .max(4)
+    .optional()
+    .describe(
+      "Price band from 1 (cheapest) to 4. NOT rupees. For a rupee budget, pick a restaurant first and use get_menu max_price.",
+    ),
   min_rating: z.number().min(0).max(5).optional(),
   max_eta_minutes: z.number().int().positive().max(MAX_ORDER_ETA).optional(),
   limit: z.number().int().min(1).max(10).optional().describe("Defaults to 5, max 10"),

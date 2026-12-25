@@ -27,6 +27,7 @@ import {
   formatStateToolSummary,
   guardFinalReply,
   MAX_HISTORY_TURNS,
+  nextLatestToolError,
   previousAssistantWasInterrupted,
   sanitizeModelToolSchema,
   trimHistory,
@@ -251,6 +252,9 @@ export async function POST(req: Request) {
           const addAttempts = new Set<string>();
           let blockedAddDishes = new Set<string>();
           const turnDishes = new Map<string, string>();
+          // Only the latest model-facing tool result matters. An error arms the
+          // empty-reply retry; any later successful result clears it.
+          let latestToolError: string | null = null;
 
           const tools: ToolSet = {};
           for (const def of connection.tools) {
@@ -282,6 +286,7 @@ export async function POST(req: Request) {
                     const data = blocked.repeated
                       ? blocked.error
                       : { error: addGate.code, message: addGate.message, hint: addGate.hint };
+                    latestToolError = nextLatestToolError(latestToolError, true, data);
                     send({
                       type: "tool-result",
                       id: toolId,
@@ -299,6 +304,7 @@ export async function POST(req: Request) {
                       message: "That item was already added in this turn.",
                       hint: "Call view_cart before adding it again.",
                     };
+                    latestToolError = nextLatestToolError(latestToolError, true, data);
                     send({
                       type: "tool-result",
                       id: toolId,
@@ -324,6 +330,7 @@ export async function POST(req: Request) {
                   });
                   if (!gate.allow) {
                     const data = { error: gate.code, message: gate.message, hint: gate.hint };
+                    latestToolError = nextLatestToolError(latestToolError, true, data);
                     send({
                       type: "tool-result",
                       id: toolId,
@@ -344,6 +351,7 @@ export async function POST(req: Request) {
 
                 const result = await connection.call(def.name, toolArgs);
                 const resultData = result.data;
+                latestToolError = nextLatestToolError(latestToolError, result.isError, resultData);
                 turnToolResults.push(resultData);
                 send({
                   type: "tool-result",
@@ -433,17 +441,21 @@ export async function POST(req: Request) {
           const runStep = async ({
             model: modelId,
             messages,
+            retryInstruction,
           }: {
             model: string;
             messages: ModelMessage[];
             step: number;
+            retryInstruction?: string;
           }) => {
             attemptHasOutput = false;
             let stepText = "";
             try {
               const result = streamText({
                 model: groq(modelId),
-                instructions,
+                instructions: retryInstruction
+                  ? `${instructions}\n\n${retryInstruction}`
+                  : instructions,
                 messages,
                 tools,
                 toolCallConcurrency: 1,
@@ -504,10 +516,17 @@ export async function POST(req: Request) {
                   send({ type: "text", delta: guard.reply, replace: true });
                 }
               }
+              // The model produced no text and no tool call. Only retry/fallback
+              // when the most recent tool result in this turn was an error.
+              let emptyReplyAfterToolError: { errorMessage: string } | undefined;
+              if (!hasToolCalls && stepText.trim().length === 0 && latestToolError !== null) {
+                emptyReplyAfterToolError = { errorMessage: latestToolError };
+              }
               return {
                 responseMessages,
                 usage: normalizeUsage(await result.usage),
                 hasToolCalls,
+                ...(emptyReplyAfterToolError ? { emptyReplyAfterToolError } : {}),
               };
             } catch (error) {
               if (attemptHasOutput) {
@@ -535,6 +554,9 @@ export async function POST(req: Request) {
                 console.log(JSON.stringify({ event: "tool_validation_retry" }));
               }
             },
+            onEmptyReplyRetry: () => {
+              console.log(JSON.stringify({ event: "empty_reply_retry" }));
+            },
             onStep: (info) => {
               console.log(
                 JSON.stringify({
@@ -551,6 +573,15 @@ export async function POST(req: Request) {
           model = outcome.model;
           requests = outcome.requests;
           usage = outcome.usage;
+
+          if (outcome.emptyReplyFallback) {
+            // A successful state-changing tool must never be hidden behind the
+            // generic empty-reply fallback; summarize its result instead.
+            const fallback = lastStateAction
+              ? formatStateToolSummary(lastStateAction.name, lastStateAction.result)
+              : outcome.emptyReplyFallback;
+            send({ type: "text", delta: fallback });
+          }
 
           console.log(
             JSON.stringify({

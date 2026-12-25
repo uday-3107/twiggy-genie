@@ -14,9 +14,12 @@ import {
   addToCartKey,
   cleanToolArgs,
   compactToolResult,
+  EMPTY_REPLY_FALLBACK,
   EMPTY_SEARCH_MEAL_HINT,
+  emptyReplyRetryInstruction,
   formatStateToolSummary,
   guardFinalReply,
+  nextLatestToolError,
   previousAssistantWasInterrupted,
   REPLY_GUARD_FALLBACK,
   sanitizeModelToolSchema,
@@ -476,10 +479,130 @@ describe("low-token policy helpers", () => {
       },
     ];
     const trimmed = trimHistory(messages);
-    expect(trimmed[1].content).toContain("Tools: search_restaurants -> 2 results");
-    expect(trimmed[3].content).toBe("Tools: get_menu -> 1 dish");
+    expect(trimmed[1].content).toContain(
+      "Tools: search_restaurants -> R001 Chaat Hub, R002 Dosa Point",
+    );
+    expect(trimmed[3].content).toBe("Tools: get_menu -> R001: D1 Chaat");
     expect(trimmed.map((m) => m.content).join(" ")).not.toContain("secret");
     expect(trimmed.map((m) => m.content).join(" ")).not.toContain("allergens");
+  });
+
+  it("keeps offered dish ids from old menu and search summaries with safe dishes next", () => {
+    const names = [
+      "Idli",
+      "Vada",
+      "Dosa",
+      "Poha",
+      "Upma",
+      "Uttapam",
+      "Puri",
+      "Bhatura",
+      "Pongal",
+      "Paneer Tikka",
+      "Chole",
+      "Rajma",
+    ];
+    const dishes = names.map((name, index) => ({
+      id: `D${String(index + 1).padStart(4, "0")}`,
+      name,
+      price: 50 + index,
+      safe_for_you: index === 2 || index === 4,
+    }));
+    const menuTrimmed = trimHistory([
+      { role: "user", content: "show menu" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          {
+            id: "menu-1",
+            name: "get_menu",
+            args: { restaurant_id: "R001" },
+            result: {
+              restaurant: { id: "R001", name: "Chaat Hub" },
+              items: dishes,
+            },
+            status: "done",
+            isError: false,
+          },
+        ],
+      },
+      { role: "assistant", content: "Would you like Paneer Tikka?" },
+      { role: "user", content: "what should I add?" },
+    ]);
+    const menuLine = menuTrimmed[1]?.content ?? "";
+    expect(menuLine).toContain("Tools: get_menu -> R001 Chaat Hub:");
+    expect(menuLine).toContain("D0010 Paneer Tikka ₹59");
+    expect(menuLine).toContain("D0003 Dosa ₹52");
+    expect(menuLine).toContain("D0005 Upma ₹54");
+    expect(menuLine.indexOf("D0010")).toBeLessThan(menuLine.indexOf("D0003"));
+    expect(menuLine.indexOf("D0003")).toBeLessThan(menuLine.indexOf("D0001"));
+    expect((menuLine.match(/\bD\d{4}\b/g) ?? []).length).toBeLessThanOrEqual(10);
+    expect(menuLine.length).toBeLessThanOrEqual(500);
+
+    const searchLine =
+      trimHistory([
+        { role: "user", content: "paneer" },
+        {
+          role: "assistant",
+          content: "Paneer Tikka is available at Dosa Point.",
+          toolCalls: [
+            {
+              id: "search-1",
+              name: "search_restaurants",
+              args: { query: "paneer" },
+              result: {
+                restaurants: [
+                  {
+                    id: "R002",
+                    name: "Dosa Point",
+                    matching_dishes: [
+                      { id: "D0001", name: "Idli", price: 40, safe_for_you: true },
+                      { id: "D0010", name: "Paneer Tikka", price: 180, safe_for_you: false },
+                    ],
+                  },
+                ],
+              },
+              status: "done",
+              isError: false,
+            },
+          ],
+        },
+      ])[1]?.content ?? "";
+    expect(searchLine).toContain("Tools: search_restaurants -> R002 Dosa Point:");
+    expect(searchLine).toContain("D0010 Paneer Tikka ₹180");
+    expect(searchLine).toContain("D0001 Idli ₹40");
+    expect(searchLine.indexOf("D0010")).toBeLessThan(searchLine.indexOf("D0001"));
+  });
+
+  it("caps menu summaries at 10 entries and 500 characters", () => {
+    const dishes = Array.from({ length: 15 }, (_, index) => ({
+      id: `D${index + 1}`,
+      name: `Very Long Traditional Family Recipe Special Dish Number ${index + 1}`,
+      price: 100 + index,
+      safe_for_you: true,
+    }));
+    const trimmed = trimHistory([
+      { role: "user", content: "menu" },
+      {
+        role: "assistant",
+        content: "",
+        toolCalls: [
+          {
+            id: "menu-long",
+            name: "get_menu",
+            args: { restaurant_id: "R001" },
+            result: { restaurant: { id: "R001", name: "Chaat Hub" }, dishes },
+            status: "done",
+            isError: false,
+          },
+        ],
+      },
+    ]);
+    const line = trimmed[1]?.content ?? "";
+    expect(line.length).toBeLessThanOrEqual(500);
+    expect((line.match(/\bD\d+\b/g) ?? []).length).toBeLessThanOrEqual(10);
+    expect(line).toContain("D1 ");
   });
 
   it("keeps the newest user message and drops empty messages", () => {
@@ -974,6 +1097,133 @@ describe("low-token policy helpers", () => {
   });
 });
 
+describe("empty reply recovery", () => {
+  it("retries once on the next model with the tool error instruction and falls back if still empty", async () => {
+    const calls: Array<{ model: string; step: number; retryInstruction?: string }> = [];
+    let retryEvents = 0;
+
+    const result = await runAgentLoop({
+      initialMessages: [{ role: "user", content: "add idli" }],
+      models: ["model-a", "model-b", "model-c"],
+      maxSteps: 2,
+      runStep: async ({ model, step, retryInstruction }) => {
+        calls.push({ model, step, ...(retryInstruction ? { retryInstruction } : {}) });
+        return {
+          responseMessages: [],
+          usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+          hasToolCalls: false,
+          emptyReplyAfterToolError: { errorMessage: "Invalid dish_id" },
+        };
+      },
+      onEmptyReplyRetry: () => {
+        retryEvents += 1;
+      },
+    });
+
+    expect(calls).toEqual([
+      { model: "model-a", step: 0 },
+      {
+        model: "model-b",
+        step: 0,
+        retryInstruction: emptyReplyRetryInstruction("Invalid dish_id"),
+      },
+    ]);
+    expect(calls[1]?.retryInstruction).toBe(
+      "The last tool call failed: Invalid dish_id. Fix the arguments and retry, or ask the user one question.",
+    );
+    expect(retryEvents).toBe(1);
+    expect(result.emptyReplyFallback).toBe(EMPTY_REPLY_FALLBACK);
+    expect(result.requests).toBe(2);
+    expect(result.model).toBe("model-b");
+    expect(result.usage).toEqual({ input_tokens: 2, output_tokens: 2, total_tokens: 4 });
+  });
+
+  it("uses the retried reply without falling back when the next model answers", async () => {
+    const calls: Array<{ model: string; retryInstruction?: string }> = [];
+    let retryEvents = 0;
+
+    const result = await runAgentLoop({
+      initialMessages: [{ role: "user", content: "add idli" }],
+      models: ["model-a", "model-b"],
+      runStep: async ({ model, retryInstruction }) => {
+        calls.push({ model, ...(retryInstruction ? { retryInstruction } : {}) });
+        if (model === "model-a") {
+          return {
+            responseMessages: [],
+            usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 },
+            hasToolCalls: false,
+            emptyReplyAfterToolError: { errorMessage: "Invalid dish_id" },
+          };
+        }
+        return {
+          responseMessages: [{ role: "assistant", content: "Added Idli." }],
+          usage: { input_tokens: 1, output_tokens: 2, total_tokens: 3 },
+          hasToolCalls: false,
+        };
+      },
+      onEmptyReplyRetry: () => {
+        retryEvents += 1;
+      },
+    });
+
+    expect(calls).toEqual([
+      { model: "model-a" },
+      {
+        model: "model-b",
+        retryInstruction: emptyReplyRetryInstruction("Invalid dish_id"),
+      },
+    ]);
+    expect(retryEvents).toBe(1);
+    expect(result.emptyReplyFallback).toBeUndefined();
+    expect(result.model).toBe("model-b");
+    expect(result.requests).toBe(2);
+  });
+
+  it("clears the latest tool error after a successful tool result", () => {
+    const error = nextLatestToolError(null, true, { message: "Invalid dish_id" });
+    expect(error).toBe("Invalid dish_id");
+    expect(nextLatestToolError(error, false, { items: [] })).toBeNull();
+    expect(nextLatestToolError(null, false, { items: [] })).toBeNull();
+    expect(nextLatestToolError(error, true, { error: "duplicate_add" })).toBe("duplicate_add");
+    expect(nextLatestToolError(null, true, {})).toBe("Tool call failed.");
+  });
+
+  it("does not retry or fall back when a later tool result succeeded", async () => {
+    const calls: string[] = [];
+    let latestToolError: string | null = null;
+    let firstStep = true;
+
+    const result = await runAgentLoop({
+      initialMessages: [{ role: "user", content: "add idli" }],
+      models: ["model-a", "model-b"],
+      maxSteps: 3,
+      runStep: async ({ model }) => {
+        calls.push(model);
+        if (firstStep) {
+          firstStep = false;
+          latestToolError = nextLatestToolError(latestToolError, true, { message: "Invalid dish_id" });
+          latestToolError = nextLatestToolError(latestToolError, false, { items: [] });
+          return {
+            responseMessages: [],
+            usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 },
+            hasToolCalls: true,
+          };
+        }
+        return {
+          responseMessages: [],
+          usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 },
+          hasToolCalls: false,
+          ...(latestToolError ? { emptyReplyAfterToolError: { errorMessage: latestToolError } } : {}),
+        };
+      },
+    });
+
+    expect(calls).toEqual(["model-a", "model-a"]);
+    expect(latestToolError).toBeNull();
+    expect(result.emptyReplyFallback).toBeUndefined();
+  });
+});
+
 describe("model-facing tool schema and arguments", () => {
   it("removes numeric and string constraints recursively while keeping enum and const", () => {
     const schema = z.toJSONSchema(
@@ -1003,9 +1253,9 @@ describe("model-facing tool schema and arguments", () => {
     expect(sanitized).toEqual({
       ...schema,
       properties: {
-        qty: { type: "integer" },
+        qty: { type: "integer", description: "Allowed range: 1 to 99." },
         kind: { type: "string", enum: ["veg", "nonveg"] },
-        query: { type: "string" },
+        query: { type: "string", description: "Allowed length: 1 to 120." },
         version: { type: ["string", "null"], const: "v1" },
       },
     });
@@ -1049,10 +1299,19 @@ describe("model-facing tool schema and arguments", () => {
 
     // The original MCP-side schema copy must never be mutated.
     expect(raw).toEqual(snapshot);
-    expect(properties.required_note).toEqual({ type: "string" });
+    expect(properties.required_note).toEqual({
+      type: "string",
+      description: "Minimum length: 1.",
+    });
     expect(properties.required_kind).toEqual({ type: "string", enum: ["veg", "nonveg"] });
-    expect(properties.note).toEqual({ type: ["string", "null"] });
-    expect(properties.qty).toEqual({ type: ["integer", "null"] });
+    expect(properties.note).toEqual({
+      type: ["string", "null"],
+      description: "Minimum length: 1.",
+    });
+    expect(properties.qty).toEqual({
+      type: ["integer", "null"],
+      description: "Allowed range: 1 to 99.",
+    });
     expect(properties.open_only).toEqual({ type: ["boolean", "null"] });
     expect(properties.kind).toEqual({ type: ["string", "null"], enum: ["veg", "nonveg", null] });
     expect(properties.mixed).toEqual({ type: ["string", "number", "null"] });
@@ -1068,6 +1327,46 @@ describe("model-facing tool schema and arguments", () => {
     });
   });
 
+  it("moves schema bounds into descriptions without mutating the original schema", () => {
+    const raw = {
+      type: "object",
+      properties: {
+        qty: {
+          type: "integer",
+          minimum: 1,
+          maximum: 4,
+          description: "Quantity.",
+        },
+        qty2: { type: "integer", minimum: 1, maximum: 99 },
+        code: { type: "string", minLength: 1 },
+        label: { type: "string", maxLength: 10, description: "Label." },
+      },
+      required: ["qty", "qty2", "code", "label"],
+    };
+    const snapshot = structuredClone(raw);
+
+    const sanitized = sanitizeModelToolSchema(raw);
+    const properties = sanitized.properties as Record<string, Record<string, unknown>>;
+
+    expect(raw).toEqual(snapshot);
+    expect(properties.qty).toEqual({
+      type: "integer",
+      description: "Quantity. Allowed range: 1 to 4.",
+    });
+    expect(properties.qty2).toEqual({
+      type: "integer",
+      description: "Allowed range: 1 to 99.",
+    });
+    expect(properties.code).toEqual({
+      type: "string",
+      description: "Minimum length: 1.",
+    });
+    expect(properties.label).toEqual({
+      type: "string",
+      description: "Label. Maximum length: 10.",
+    });
+  });
+
   it("makes optional fields nullable in the real SearchIn and MenuIn schemas", () => {
     const searchRaw = z.toJSONSchema(SearchIn) as Record<string, unknown>;
     const searchSnapshot = structuredClone(searchRaw);
@@ -1076,6 +1375,11 @@ describe("model-facing tool schema and arguments", () => {
     expect(searchRaw).toEqual(searchSnapshot);
     expect(searchProperties.cuisine?.type).toEqual(["string", "null"]);
     expect(searchProperties.query?.type).toEqual(["string", "null"]);
+    expect(searchProperties.max_price_band?.description).toBe(
+      "Price band from 1 (cheapest) to 4. NOT rupees. For a rupee budget, pick a restaurant first and use get_menu max_price. Allowed range: 1 to 4.",
+    );
+    expect(SearchIn.safeParse({ max_price_band: 4 }).success).toBe(true);
+    expect(SearchIn.safeParse({ max_price_band: 5 }).success).toBe(false);
 
     const menuRaw = z.toJSONSchema(MenuIn) as Record<string, unknown>;
     const menuSnapshot = structuredClone(menuRaw);

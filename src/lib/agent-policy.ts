@@ -11,6 +11,34 @@ export const EMPTY_SEARCH_MEAL_HINT =
 export const REPLY_GUARD_FALLBACK =
   "Please name a dish you'd like, and I'll check what's available.";
 
+export const EMPTY_REPLY_FALLBACK =
+  "I couldn't complete that. Please tell me the dish or cuisine you want.";
+
+export function emptyReplyRetryInstruction(errorMessage: string): string {
+  const message = errorMessage.trim().replace(/\.+$/, "");
+  return `The last tool call failed: ${message}. Fix the arguments and retry, or ask the user one question.`;
+}
+
+export function toolResultErrorMessage(data: unknown): string {
+  if (isRecord(data)) {
+    if (typeof data.message === "string" && data.message.trim()) return data.message.trim();
+    if (typeof data.error === "string" && data.error.trim()) return data.error.trim();
+  }
+  if (typeof data === "string" && data.trim()) return data.trim();
+  return "";
+}
+
+// Only the latest tool result matters: an error arms the empty-reply retry,
+// while any later successful tool result clears it.
+export function nextLatestToolError(
+  _current: string | null,
+  isError: boolean,
+  data: unknown,
+): string | null {
+  if (!isError) return null;
+  return toolResultErrorMessage(data) || "Tool call failed.";
+}
+
 export const SYSTEM_PROMPT = `You are Twiggy Genie, a concise food-ordering assistant in India. Use ONLY tool data. Never invent restaurants, dishes, prices, ratings, ETAs, discounts, addresses or order status.
 
 Order flow:
@@ -139,6 +167,29 @@ const MODEL_SCHEMA_DROP_KEYS = new Set([
   "format",
 ]);
 
+function boundDescription(schema: Record<string, unknown>): string | undefined {
+  const notes: string[] = [];
+  const minimum = schema.minimum;
+  const maximum = schema.maximum;
+  if (typeof minimum === "number" && typeof maximum === "number") {
+    notes.push(`Allowed range: ${minimum} to ${maximum}.`);
+  } else if (typeof minimum === "number") {
+    notes.push(`Minimum: ${minimum}.`);
+  } else if (typeof maximum === "number") {
+    notes.push(`Maximum: ${maximum}.`);
+  }
+  const minLength = schema.minLength;
+  const maxLength = schema.maxLength;
+  if (typeof minLength === "number" && typeof maxLength === "number") {
+    notes.push(`Allowed length: ${minLength} to ${maxLength}.`);
+  } else if (typeof minLength === "number") {
+    notes.push(`Minimum length: ${minLength}.`);
+  } else if (typeof maxLength === "number") {
+    notes.push(`Maximum length: ${maxLength}.`);
+  }
+  return notes.length > 0 ? notes.join(" ") : undefined;
+}
+
 function hasNullType(type: unknown): boolean {
   return type === "null" || (Array.isArray(type) && type.includes("null"));
 }
@@ -180,6 +231,11 @@ function sanitizeModelSchemaValue(value: unknown): unknown {
   for (const [key, child] of Object.entries(value)) {
     if (MODEL_SCHEMA_DROP_KEYS.has(key)) continue;
     result[key] = sanitizeModelSchemaValue(child);
+  }
+  const bound = boundDescription(value);
+  if (bound) {
+    const existing = typeof result.description === "string" ? result.description.trim() : "";
+    result.description = existing ? `${existing} ${bound}` : bound;
   }
   if (isRecord(result.properties)) {
     const required = new Set<string>();
@@ -315,7 +371,114 @@ export function addToCartKey(args: Record<string, unknown>): string {
   return `${dishId}:${qtyKey}`;
 }
 
-function summarizeToolCall(tool: ToolEvent): string {
+const MAX_SUMMARY_DISHES = 10;
+// Reserve room for trimHistory's "Tools: " prefix so the whole tool line stays
+// at or under the 500-character history budget.
+const MAX_SUMMARY_CHARS = 500 - "Tools: ".length;
+
+function summarizeDishToolResult(
+  name: "get_menu" | "search_restaurants",
+  data: Record<string, unknown>,
+  args: Record<string, unknown>,
+  assistantText: string,
+): string {
+  type Group = { label: string; dishes: unknown[] };
+  const groups: Group[] = [];
+  if (name === "get_menu") {
+    const restaurant = isRecord(data.restaurant) ? data.restaurant : {};
+    const id =
+      typeof restaurant.id === "string"
+        ? restaurant.id
+        : typeof args.restaurant_id === "string"
+          ? args.restaurant_id
+          : "";
+    const restaurantName = typeof restaurant.name === "string" ? restaurant.name : "";
+    const list = data.items ?? data.dishes ?? data.menu;
+    groups.push({
+      label: [id, restaurantName].filter(Boolean).join(" "),
+      dishes: Array.isArray(list) ? list : [],
+    });
+  } else {
+    const list = Array.isArray(data.restaurants) ? data.restaurants : [];
+    for (const raw of list) {
+      if (!isRecord(raw)) continue;
+      const id = typeof raw.id === "string" ? raw.id : "";
+      const restaurantName = typeof raw.name === "string" ? raw.name : "";
+      const dishes = raw.matching_dishes ?? raw.dishes ?? raw.items;
+      groups.push({
+        label: [id, restaurantName].filter(Boolean).join(" "),
+        dishes: Array.isArray(dishes) ? dishes : [],
+      });
+    }
+  }
+
+  type Entry = { group: number; text: string; offered: boolean; safe: boolean; order: number };
+  const entries: Entry[] = [];
+  let order = 0;
+  groups.forEach((group, groupIndex) => {
+    for (const raw of group.dishes) {
+      if (!isRecord(raw)) continue;
+      if (typeof raw.id !== "string" || typeof raw.name !== "string") continue;
+      const id = raw.id.trim();
+      const dishName = raw.name.trim();
+      if (!id || !dishName) continue;
+      const price = typeof raw.price === "number" ? ` ₹${raw.price}` : "";
+      entries.push({
+        group: groupIndex,
+        text: `${id} ${dishName}${price}`,
+        offered: assistantText.includes(dishName.toLowerCase()),
+        safe: raw.safe_for_you === true,
+        order: order++,
+      });
+    }
+  });
+  // Offered dishes come first so a dish named earlier can still be added by id,
+  // then safe dishes, then stable input order.
+  entries.sort((a, b) => {
+    if (a.offered !== b.offered) return a.offered ? -1 : 1;
+    if (a.safe !== b.safe) return a.safe ? -1 : 1;
+    return a.order - b.order;
+  });
+  const selected = entries.slice(0, MAX_SUMMARY_DISHES);
+  const prefix = `${name} -> `;
+  if (selected.length === 0) {
+    const labels = groups.map((group) => group.label).filter(Boolean);
+    const fallback =
+      prefix +
+      (labels.length > 0
+        ? labels.join(", ")
+        : name === "get_menu"
+          ? "0 dishes"
+          : "0 results");
+    return fallback.length > MAX_SUMMARY_CHARS ? fallback.slice(0, MAX_SUMMARY_CHARS) : fallback;
+  }
+
+  const grouped = new Map<number, Entry[]>();
+  for (const entry of selected) {
+    const list = grouped.get(entry.group) ?? [];
+    list.push(entry);
+    grouped.set(entry.group, list);
+  }
+  let summary = prefix;
+  let used = 0;
+  for (const [groupIndex, list] of grouped) {
+    const label = groups[groupIndex]?.label ?? "";
+    let firstInGroup = true;
+    for (const entry of list) {
+      const separator = used === 0 ? "" : firstInGroup ? "; " : ", ";
+      const labelText = firstInGroup && label ? `${label}: ` : "";
+      if (summary.length + separator.length + labelText.length + entry.text.length > MAX_SUMMARY_CHARS) {
+        return summary;
+      }
+      summary += separator + labelText + entry.text;
+      used += 1;
+      firstInGroup = false;
+    }
+  }
+  return summary;
+}
+
+function summarizeToolCall(tool: ToolEvent, assistantText = ""): string {
   if (tool.status === "running") return `${tool.name} -> running`;
   if (tool.isError || tool.status === "error") {
     const error =
@@ -326,14 +489,14 @@ function summarizeToolCall(tool: ToolEvent): string {
   }
   const data = isRecord(tool.result) ? tool.result : {};
   switch (tool.name) {
-    case "search_restaurants": {
-      const count = Array.isArray(data.restaurants) ? data.restaurants.length : 0;
-      return `search_restaurants -> ${count} result${count === 1 ? "" : "s"}`;
-    }
-    case "get_menu": {
-      const count = Array.isArray(data.dishes) ? data.dishes.length : 0;
-      return `get_menu -> ${count} dish${count === 1 ? "" : "es"}`;
-    }
+    case "search_restaurants":
+    case "get_menu":
+      return summarizeDishToolResult(
+        tool.name,
+        data,
+        isRecord(tool.args) ? tool.args : {},
+        assistantText,
+      );
     case "add_to_cart":
     case "view_cart":
     case "update_cart_item": {
@@ -626,11 +789,19 @@ export function trimHistory(messages: ChatMessage[], maxTurns = MAX_HISTORY_TURN
     if (usersSeen >= maxTurns) break;
   }
 
+  const retained = messages.slice(startIndex);
+  const assistantText = retained
+    .filter((message) => message.role === "assistant")
+    .map((message) => message.content)
+    .join("\n")
+    .toLowerCase();
   const result: ChatMessage[] = [];
-  for (const message of messages.slice(startIndex)) {
+  for (const message of retained) {
     let content = message.content.trim();
     if (message.role === "assistant" && message.toolCalls && message.toolCalls.length > 0) {
-      const summaries = message.toolCalls.map(summarizeToolCall).join("; ");
+      const summaries = message.toolCalls
+        .map((tool) => summarizeToolCall(tool, assistantText))
+        .join("; ");
       content = content ? `${content}\nTools: ${summaries}` : `Tools: ${summaries}`;
     }
     if (!content) continue;
