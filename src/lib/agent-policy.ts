@@ -125,6 +125,106 @@ function compactList(value: unknown, fields: readonly string[]): unknown {
   return Array.isArray(value) ? value.map((item) => pick(item, fields)) : value;
 }
 
+// Groq validates tool schemas strictly and rejects calls where optional fields
+// are "" or null. The MCP server keeps its full validation; only the schema copy
+// given to the model drops constraints and allows null on optional properties.
+const MODEL_SCHEMA_DROP_KEYS = new Set([
+  "minLength",
+  "maxLength",
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "pattern",
+  "format",
+]);
+
+function hasNullType(type: unknown): boolean {
+  return type === "null" || (Array.isArray(type) && type.includes("null"));
+}
+
+function hasNullBranch(branches: unknown): boolean {
+  return (
+    Array.isArray(branches) &&
+    branches.some((branch) => isRecord(branch) && hasNullType(branch.type))
+  );
+}
+
+// Optional properties may be omitted, but models sometimes send null instead.
+// Add null to the schema copy so those calls validate; cleanToolArgs removes the
+// key before the request reaches MCP.
+function allowNullProperty(property: unknown): unknown {
+  if (!isRecord(property)) return property;
+  const result: Record<string, unknown> = { ...property };
+  if (typeof result.type === "string") {
+    if (result.type !== "null") result.type = [result.type, "null"];
+  } else if (Array.isArray(result.type) && !result.type.includes("null")) {
+    result.type = [...result.type, "null"];
+  }
+  if (Array.isArray(result.enum) && !result.enum.includes(null)) {
+    result.enum = [...result.enum, null];
+  }
+  for (const keyword of ["anyOf", "oneOf"] as const) {
+    const branches = result[keyword];
+    if (Array.isArray(branches) && !hasNullBranch(branches)) {
+      result[keyword] = [...branches, { type: "null" }];
+    }
+  }
+  return result;
+}
+
+function sanitizeModelSchemaValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sanitizeModelSchemaValue);
+  if (!isRecord(value)) return value;
+  const result: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (MODEL_SCHEMA_DROP_KEYS.has(key)) continue;
+    result[key] = sanitizeModelSchemaValue(child);
+  }
+  if (isRecord(result.properties)) {
+    const required = new Set<string>();
+    if (Array.isArray(result.required)) {
+      for (const key of result.required) {
+        if (typeof key === "string") required.add(key);
+      }
+    }
+    const properties: Record<string, unknown> = {};
+    for (const [key, property] of Object.entries(result.properties)) {
+      properties[key] = required.has(key) ? property : allowNullProperty(property);
+    }
+    result.properties = properties;
+  }
+  return result;
+}
+
+export function sanitizeModelToolSchema(
+  schema: Record<string, unknown>,
+): Record<string, unknown> {
+  return sanitizeModelSchemaValue(schema) as Record<string, unknown>;
+}
+
+// Models sometimes send "" or null for optional fields that mean "absent".
+// Required fields are always kept so the server can return its own structured
+// validation error if the model really sent an empty required value.
+export function cleanToolArgs(
+  args: Record<string, unknown>,
+  inputSchema?: Record<string, unknown>,
+): Record<string, unknown> {
+  const required = new Set<string>();
+  const rawRequired = inputSchema?.required;
+  if (Array.isArray(rawRequired)) {
+    for (const key of rawRequired) {
+      if (typeof key === "string") required.add(key);
+    }
+  }
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(args)) {
+    if (!required.has(key) && (value === "" || value === null)) continue;
+    cleaned[key] = value;
+  }
+  return cleaned;
+}
+
 export function compactToolResult(
   name: string,
   data: unknown,

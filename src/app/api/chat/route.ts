@@ -21,12 +21,14 @@ import { runAgentLoop } from "@/lib/agent-loop";
 import {
   addToCartKey,
   buildInstructions,
+  cleanToolArgs,
   compactCartForPrompt,
   compactToolResult,
   formatStateToolSummary,
   guardFinalReply,
   MAX_HISTORY_TURNS,
   previousAssistantWasInterrupted,
+  sanitizeModelToolSchema,
   trimHistory,
 } from "@/lib/agent-policy";
 import { gateAddToCart, gatePlaceOrder, inspectConversation, type PendingPreview } from "@/lib/confirmation-gate";
@@ -247,13 +249,16 @@ export async function POST(req: Request) {
           for (const def of connection.tools) {
             tools[def.name] = dynamicTool({
               description: def.description ?? def.name,
-              inputSchema: jsonSchema<Record<string, unknown>>(def.inputSchema as JSONSchema7),
+              inputSchema: jsonSchema<Record<string, unknown>>(
+                sanitizeModelToolSchema(def.inputSchema) as JSONSchema7,
+              ),
               execute: async (args, options) => {
                 attemptHasOutput = true;
                 turnToolCalls += 1;
                 turnHadToolCalls = true;
                 const toolId = options?.toolCallId || `call_${++toolSeq}`;
-                const toolArgs: Record<string, unknown> = isRecord(args) ? args : {};
+                const rawToolArgs: Record<string, unknown> = isRecord(args) ? args : {};
+                const toolArgs = cleanToolArgs(rawToolArgs, def.inputSchema);
                 send({ type: "tool-call", id: toolId, name: def.name, args: toolArgs });
 
                 if (def.name === "add_to_cart") {
@@ -514,6 +519,8 @@ export async function POST(req: Request) {
                 );
               } else if (event.outcome === "model_unavailable") {
                 console.warn(`Model ${event.model} unavailable; trying next model.`);
+              } else if (event.outcome === "tool_validation") {
+                console.log(JSON.stringify({ event: "tool_validation_retry" }));
               }
             },
             onStep: (info) => {

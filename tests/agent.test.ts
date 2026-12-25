@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { runAgentLoop } from "../src/lib/agent-loop";
 import {
   ModelBusyError,
@@ -11,15 +12,18 @@ import {
 } from "../src/lib/llm";
 import {
   addToCartKey,
+  cleanToolArgs,
   compactToolResult,
   EMPTY_SEARCH_MEAL_HINT,
   formatStateToolSummary,
   guardFinalReply,
   previousAssistantWasInterrupted,
   REPLY_GUARD_FALLBACK,
+  sanitizeModelToolSchema,
   SYSTEM_PROMPT,
   trimHistory,
 } from "../src/lib/agent-policy";
+import { MenuIn, SearchIn } from "../src/lib/mcp/schemas";
 import {
   gateAddToCart,
   gatePlaceOrder,
@@ -102,6 +106,19 @@ describe("model fallback chain", () => {
         responseBody: { error: { message: "The model `x` has been decommissioned" } },
       }),
     ).toEqual({ kind: "model_unavailable" });
+    expect(
+      classifyModelError({
+        statusCode: 400,
+        message: "Invalid tool call: minLength: got 0, want 1",
+      }),
+    ).toEqual({ kind: "tool_validation" });
+    expect(classifyModelError({ statusCode: 400, message: "minimum: got 0, want 1" })).toEqual({
+      kind: "tool_validation",
+    });
+    expect(classifyModelError({ statusCode: 400, message: "maximum: got 100, want 99" })).toEqual({
+      kind: "tool_validation",
+    });
+    expect(classifyModelError({ statusCode: 400, message: "bad request" })).toBeNull();
     expect(classifyModelError({ statusCode: 401, message: "Invalid API key" })).toBeNull();
     expect(classifyModelError(new Error("random failure"))).toBeNull();
   });
@@ -879,6 +896,199 @@ describe("low-token policy helpers", () => {
     });
     expect(second.model).toBe("good-model");
     expect(attempts).toEqual(["missing-model", "good-model", "good-model"]);
+  });
+
+  it("retries once on the next model after a 400 tool-validation error", async () => {
+    const cooldowns = new Map<string, number>();
+    const attempts: string[] = [];
+    const events: Array<{ model: string; outcome: string }> = [];
+
+    const result = await runWithFallback({
+      models: ["model-a", "model-b"],
+      cooldowns,
+      now: () => 10_000,
+      onEvent: (event) => events.push(event),
+      attempt: async (model) => {
+        attempts.push(model);
+        if (model === "model-a") {
+          throw { statusCode: 400, message: "Invalid tool call: minLength: got 0, want 1" };
+        }
+        return "answer";
+      },
+    });
+
+    expect(result).toEqual({ model: "model-b", value: "answer", requests: 2 });
+    expect(attempts).toEqual(["model-a", "model-b"]);
+    expect(events).toEqual([
+      { model: "model-a", outcome: "tool_validation" },
+      { model: "model-b", outcome: "ok" },
+    ]);
+    // The failing model is skipped only for this step, not globally cooled down.
+    expect(cooldowns.has("model-a")).toBe(false);
+  });
+
+  it("does not retry more than once after repeated 400 tool-validation errors", async () => {
+    const attempts: string[] = [];
+    const events: Array<{ model: string; outcome: string }> = [];
+
+    await expect(
+      runWithFallback({
+        models: ["model-a", "model-b", "model-c"],
+        cooldowns: new Map(),
+        now: () => 10_000,
+        onEvent: (event) => events.push(event),
+        attempt: async (model) => {
+          attempts.push(model);
+          throw { statusCode: 400, message: "maximum: got 100, want 99" };
+        },
+      }),
+    ).rejects.toMatchObject({ statusCode: 400 });
+
+    expect(attempts).toEqual(["model-a", "model-b"]);
+    expect(events).toEqual([{ model: "model-a", outcome: "tool_validation" }]);
+  });
+});
+
+describe("model-facing tool schema and arguments", () => {
+  it("removes numeric and string constraints recursively while keeping enum and const", () => {
+    const schema = z.toJSONSchema(
+      z.object({
+        qty: z.number().int().min(1).max(99),
+        kind: z.enum(["veg", "nonveg"]),
+        query: z.string().trim().min(1).max(120).regex(/^.+$/),
+      }),
+    ) as Record<string, unknown>;
+    const withConst = {
+      ...schema,
+      properties: {
+        ...(schema.properties as Record<string, unknown>),
+        version: { type: "string", const: "v1" },
+      },
+      pattern: "^object$",
+      format: "custom",
+      exclusiveMinimum: 0,
+      exclusiveMaximum: 100,
+    };
+    const snapshot = structuredClone(withConst);
+
+    const sanitized = sanitizeModelToolSchema(withConst);
+
+    // The original MCP-side schema copy must never be mutated.
+    expect(withConst).toEqual(snapshot);
+    expect(sanitized).toEqual({
+      ...schema,
+      properties: {
+        qty: { type: "integer" },
+        kind: { type: "string", enum: ["veg", "nonveg"] },
+        query: { type: "string" },
+        version: { type: ["string", "null"], const: "v1" },
+      },
+    });
+    const serialized = JSON.stringify(sanitized);
+    for (const key of [
+      "minLength",
+      "maxLength",
+      "minimum",
+      "maximum",
+      "exclusiveMinimum",
+      "exclusiveMaximum",
+      "pattern",
+      "format",
+    ]) {
+      expect(serialized).not.toContain(`"${key}"`);
+    }
+  });
+
+  it("allows null for optional string, integer, boolean and enum properties but not required ones", () => {
+    const raw = {
+      type: "object",
+      properties: {
+        required_note: { type: "string", minLength: 1 },
+        required_kind: { type: "string", enum: ["veg", "nonveg"] },
+        note: { type: "string", minLength: 1 },
+        qty: { type: "integer", minimum: 1, maximum: 99 },
+        open_only: { type: "boolean" },
+        kind: { type: "string", enum: ["veg", "nonveg"] },
+        mixed: { type: ["string", "number"] },
+        already_nullable: { type: ["string", "null"] },
+        option_any: { anyOf: [{ type: "string" }, { type: "number" }] },
+        option_one: { oneOf: [{ type: "string" }, { type: "number" }] },
+        existing_null_branch: { anyOf: [{ type: "string" }, { type: "null" }] },
+      },
+      required: ["required_note", "required_kind"],
+    };
+    const snapshot = structuredClone(raw);
+
+    const sanitized = sanitizeModelToolSchema(raw);
+    const properties = sanitized.properties as Record<string, Record<string, unknown>>;
+
+    // The original MCP-side schema copy must never be mutated.
+    expect(raw).toEqual(snapshot);
+    expect(properties.required_note).toEqual({ type: "string" });
+    expect(properties.required_kind).toEqual({ type: "string", enum: ["veg", "nonveg"] });
+    expect(properties.note).toEqual({ type: ["string", "null"] });
+    expect(properties.qty).toEqual({ type: ["integer", "null"] });
+    expect(properties.open_only).toEqual({ type: ["boolean", "null"] });
+    expect(properties.kind).toEqual({ type: ["string", "null"], enum: ["veg", "nonveg", null] });
+    expect(properties.mixed).toEqual({ type: ["string", "number", "null"] });
+    expect(properties.already_nullable).toEqual({ type: ["string", "null"] });
+    expect(properties.option_any).toEqual({
+      anyOf: [{ type: "string" }, { type: "number" }, { type: "null" }],
+    });
+    expect(properties.option_one).toEqual({
+      oneOf: [{ type: "string" }, { type: "number" }, { type: "null" }],
+    });
+    expect(properties.existing_null_branch).toEqual({
+      anyOf: [{ type: "string" }, { type: "null" }],
+    });
+  });
+
+  it("makes optional fields nullable in the real SearchIn and MenuIn schemas", () => {
+    const searchRaw = z.toJSONSchema(SearchIn) as Record<string, unknown>;
+    const searchSnapshot = structuredClone(searchRaw);
+    const search = sanitizeModelToolSchema(searchRaw);
+    const searchProperties = search.properties as Record<string, Record<string, unknown>>;
+    expect(searchRaw).toEqual(searchSnapshot);
+    expect(searchProperties.cuisine?.type).toEqual(["string", "null"]);
+    expect(searchProperties.query?.type).toEqual(["string", "null"]);
+
+    const menuRaw = z.toJSONSchema(MenuIn) as Record<string, unknown>;
+    const menuSnapshot = structuredClone(menuRaw);
+    const menu = sanitizeModelToolSchema(menuRaw);
+    const menuProperties = menu.properties as Record<string, Record<string, unknown>>;
+    expect(menuRaw).toEqual(menuSnapshot);
+    expect(menuProperties.query?.type).toEqual(["string", "null"]);
+    expect(menuProperties.restaurant_id?.type).toBe("string");
+    expect(menu.required).toEqual(["restaurant_id"]);
+  });
+
+  it("drops empty optional cuisine and query so the MCP input schema accepts the call", () => {
+    const searchSchema = z.toJSONSchema(SearchIn) as Record<string, unknown>;
+    const searchArgs = cleanToolArgs(
+      { query: "", cuisine: "", city: "Bengaluru", open_only: true },
+      searchSchema,
+    );
+    expect(searchArgs).toEqual({ city: "Bengaluru", open_only: true });
+    expect(SearchIn.safeParse(searchArgs).success).toBe(true);
+    // Server-side validation stays strict: an empty value sent directly is rejected.
+    expect(SearchIn.safeParse({ query: "" }).success).toBe(false);
+    expect(SearchIn.safeParse({ cuisine: "" }).success).toBe(false);
+
+    const menuSchema = z.toJSONSchema(MenuIn) as Record<string, unknown>;
+    const menuArgs = cleanToolArgs({ restaurant_id: "R001", query: "" }, menuSchema);
+    expect(menuArgs).toEqual({ restaurant_id: "R001" });
+    expect(MenuIn.safeParse(menuArgs).success).toBe(true);
+  });
+
+  it("keeps required fields even when they are empty and drops null optionals", () => {
+    const menuSchema = z.toJSONSchema(MenuIn) as Record<string, unknown>;
+    const cleaned = cleanToolArgs(
+      { restaurant_id: "", query: null, safe_only: null },
+      menuSchema,
+    );
+    expect(cleaned).toEqual({ restaurant_id: "" });
+    // Let the MCP server return its structured error for the empty required id.
+    expect(MenuIn.safeParse(cleaned).success).toBe(false);
   });
 });
 

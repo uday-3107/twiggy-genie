@@ -10,12 +10,14 @@ export const MAX_BUSY_WAIT_MS = 8_000;
 
 export type ModelErrorInfo =
   | { kind: "rate_limit"; retryAfterMs: number }
-  | { kind: "model_unavailable" };
+  | { kind: "model_unavailable" }
+  | { kind: "tool_validation" };
 
 export type FallbackEvent =
   | { model: string; outcome: "ok" }
   | { model: string; outcome: "rate_limit"; retryAfterMs: number }
-  | { model: string; outcome: "model_unavailable" };
+  | { model: string; outcome: "model_unavailable" }
+  | { model: string; outcome: "tool_validation" };
 
 export class NoFallbackError extends Error {
   constructor(readonly original: unknown) {
@@ -125,6 +127,8 @@ function errorChain(error: unknown): Record<string, unknown>[] {
 export function classifyModelError(err: unknown, nowMs = Date.now()): ModelErrorInfo | null {
   const unavailable =
     /model[_\s-]?(?:not[_\s-]?found|unavailable|not[_\s-]?available)|no such model|does not exist|unknown model|invalid model|decommissioned|decommission/i;
+  const toolValidation =
+    /minLength|maxLength|minimum|maximum|tool[_\s-]?(?:call|use|validation)|function[_\s-]?call|schema validation|invalid tool/i;
 
   for (const entry of errorChain(err)) {
     const status = getStatus(entry);
@@ -134,6 +138,9 @@ export function classifyModelError(err: unknown, nowMs = Date.now()): ModelError
     }
     if (status === 404 || unavailable.test(getText(entry))) {
       return { kind: "model_unavailable" };
+    }
+    if (status === 400 && toolValidation.test(getText(entry))) {
+      return { kind: "tool_validation" };
     }
   }
   return null;
@@ -179,6 +186,7 @@ export async function runWithFallback<T>(options: {
   const unavailable = new Set<string>();
   let requests = 0;
   let waitedMs = 0;
+  let toolValidationRetries = 0;
 
   while (true) {
     let earliestCooldown = Infinity;
@@ -199,6 +207,19 @@ export async function runWithFallback<T>(options: {
         const current = now();
         const info = classifyModelError(error, current);
         if (!info) throw error;
+        if (info.kind === "tool_validation") {
+          if (toolValidationRetries >= 1) throw error;
+          const currentIndex = models.indexOf(model);
+          const hasNextModel = models
+            .slice(currentIndex + 1)
+            .some((next) => !unavailable.has(next));
+          if (!hasNextModel) throw error;
+          toolValidationRetries += 1;
+          // Skip this model only for this step; do not add a global cooldown.
+          unavailable.add(model);
+          options.onEvent?.({ model, outcome: "tool_validation" });
+          continue;
+        }
         if (info.kind === "rate_limit") {
           const cooldownUntil = current + info.retryAfterMs;
           cooldowns.set(model, cooldownUntil);
