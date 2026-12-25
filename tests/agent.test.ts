@@ -25,10 +25,13 @@ import {
 } from "../src/lib/agent-policy";
 import { MenuIn, SearchIn } from "../src/lib/mcp/schemas";
 import {
+  ADD_GATE_BLOCKED_HINT,
+  ADD_GATE_BLOCKED_MESSAGE,
   gateAddToCart,
   gatePlaceOrder,
   inspectConversation,
   isExplicitAffirmative,
+  recordBlockedAddDish,
 } from "../src/lib/confirmation-gate";
 import { MODEL_UNAVAILABLE_COOLDOWN_MS } from "../src/lib/llm";
 import { applyAssistantText, type ChatMessage } from "../src/lib/chat-types";
@@ -634,7 +637,8 @@ describe("low-token policy helpers", () => {
     expect(unknown).toMatchObject({
       allow: false,
       code: "invalid_input",
-      hint: "Call get_menu first to verify the dish name",
+      message: ADD_GATE_BLOCKED_MESSAGE,
+      hint: ADD_GATE_BLOCKED_HINT,
     });
 
     const mismatch = gateAddToCart({
@@ -646,11 +650,9 @@ describe("low-token policy helpers", () => {
     expect(mismatch).toMatchObject({
       allow: false,
       code: "invalid_input",
-      hint: "Call get_menu first to verify the dish name",
+      message: ADD_GATE_BLOCKED_MESSAGE,
+      hint: ADD_GATE_BLOCKED_HINT,
     });
-    if (!mismatch.allow) {
-      expect(mismatch.message).toContain("Paneer Tikka");
-    }
 
     const wordShare = gateAddToCart({
       dishId: "D0001",
@@ -673,6 +675,29 @@ describe("low-token policy helpers", () => {
       });
       expect(allowed).toEqual({ allow: true });
     }
+  });
+
+  it("tracks blocked add dishes and returns duplicate_add on a repeat block in one turn", () => {
+    const first = recordBlockedAddDish(new Set<string>(), " D0001 ");
+    expect(first.repeated).toBe(false);
+    expect([...first.blockedDishes]).toEqual(["D0001"]);
+
+    const second = recordBlockedAddDish(first.blockedDishes, "D0001");
+    expect(second.repeated).toBe(true);
+    if (second.repeated) {
+      expect(second.error).toEqual({
+        error: "duplicate_add",
+        message:
+          "Not added. This dish was already refused this turn. Stop and ask the user which dish they want.",
+        hint: "Call view_cart before adding it again.",
+      });
+    }
+    // Input set is never mutated.
+    expect([...first.blockedDishes]).toEqual(["D0001"]);
+
+    const otherDish = recordBlockedAddDish(second.blockedDishes, "D0002");
+    expect(otherDish.repeated).toBe(false);
+    expect([...otherDish.blockedDishes]).toEqual(["D0001", "D0002"]);
   });
 
   it("replaces the intent 2 no-tool reply that invented three restaurants", () => {

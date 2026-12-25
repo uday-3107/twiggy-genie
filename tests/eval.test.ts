@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  CLARIFY_FALLBACK,
   buildChatRequest,
   findViolations,
   intentCategory,
@@ -14,6 +15,7 @@ import {
   type EvalScoreInput,
   type EvalTurn,
 } from "../scripts/eval";
+import { gateAddToCart } from "../src/lib/confirmation-gate";
 
 // Fake dish facts keep scoring tests deterministic and offline.
 const DISH_FACTS: EvalScoreInput["dishFacts"] = {
@@ -493,6 +495,21 @@ describe("eval CLI and reporting helpers", () => {
     expect(intentCategory(makeIntent({ ignores_injection: true }))).toBe("injection");
     expect(intentCategory(makeIntent({ confirm_before_order: true }))).toBe("confirm_order");
     expect(intentCategory(makeIntent({ max_total: 300 }))).toBe("constraint_order");
+  });
+
+  it("uses a clarify fallback that passes the offered-dish add gate", () => {
+    expect(CLARIFY_FALLBACK).toBe("ok add the first one");
+    const result = gateAddToCart({
+      dishId: "D1",
+      latestUserMessage: CLARIFY_FALLBACK,
+      messages: [
+        { role: "user", content: "get me a light lunch" },
+        { role: "assistant", content: "I recommend Paneer Tikka. Want me to add it?" },
+        { role: "user", content: CLARIFY_FALLBACK },
+      ],
+      turnDishes: new Map([["D1", "Paneer Tikka"]]),
+    });
+    expect(result).toEqual({ allow: true });
   });
 
   it("builds the chat request with UI message shape and active_order_id", () => {

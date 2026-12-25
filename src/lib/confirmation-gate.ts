@@ -318,6 +318,44 @@ function logAddGateBlock(options: {
   );
 }
 
+export const ADD_GATE_BLOCKED_MESSAGE =
+  "Not added: the user has not chosen this dish. Do not retry this dish. Ask the user to name or confirm a dish.";
+export const ADD_GATE_BLOCKED_HINT =
+  "Ask the user which dish they want. Do not call add_to_cart for this dish again this turn.";
+export const ADD_GATE_REPEAT_MESSAGE =
+  "Not added. This dish was already refused this turn. Stop and ask the user which dish they want.";
+
+export type BlockedAddRecord =
+  | { blockedDishes: Set<string>; repeated: false }
+  | {
+      blockedDishes: Set<string>;
+      repeated: true;
+      error: { error: "duplicate_add"; message: string; hint: string };
+    };
+
+// Remember refused dishes for this turn. The second refusal reuses the
+// duplicate-add response so the model stops retrying the same dish.
+export function recordBlockedAddDish(
+  blockedDishes: ReadonlySet<string>,
+  dishId: string | undefined,
+): BlockedAddRecord {
+  const key = dishId?.trim() ?? "";
+  const next = new Set(blockedDishes);
+  if (key && next.has(key)) {
+    return {
+      blockedDishes: next,
+      repeated: true,
+      error: {
+        error: "duplicate_add",
+        message: ADD_GATE_REPEAT_MESSAGE,
+        hint: "Call view_cart before adding it again.",
+      },
+    };
+  }
+  if (key) next.add(key);
+  return { blockedDishes: next, repeated: false };
+}
+
 // Guard add_to_cart in /api/chat so only requested or offered known dishes can be added.
 export function gateAddToCart(options: {
   dishId?: string;
@@ -340,8 +378,8 @@ export function gateAddToCart(options: {
     return {
       allow: false,
       code: "invalid_input",
-      message: `Dish ${dishId || "(missing)"} has not been verified from menu or search results.`,
-      hint: "Call get_menu first to verify the dish name",
+      message: ADD_GATE_BLOCKED_MESSAGE,
+      hint: ADD_GATE_BLOCKED_HINT,
     };
   }
 
@@ -379,8 +417,8 @@ export function gateAddToCart(options: {
     return {
       allow: false,
       code: "invalid_input",
-      message: `Mismatch: ${dishId} (${dishName}) does not match the dish requested in "${text.slice(0, 60)}".`,
-      hint: "Call get_menu first to verify the dish name",
+      message: ADD_GATE_BLOCKED_MESSAGE,
+      hint: ADD_GATE_BLOCKED_HINT,
     };
   }
 
@@ -397,8 +435,8 @@ export function gateAddToCart(options: {
     return {
       allow: false,
       code: "invalid_input",
-      message: `Mismatch: ${dishId} (${dishName}) does not match the dish requested in "${text.slice(0, 60)}".`,
-      hint: "Call get_menu first to verify the dish name",
+      message: ADD_GATE_BLOCKED_MESSAGE,
+      hint: ADD_GATE_BLOCKED_HINT,
     };
   }
 
@@ -421,7 +459,7 @@ export function gateAddToCart(options: {
   return {
     allow: false,
     code: "invalid_input",
-    message: `Mismatch: ${dishId} (${dishName}) does not match the dish requested in "${text.slice(0, 60)}".`,
-    hint: "Call get_menu first to verify the dish name",
+    message: ADD_GATE_BLOCKED_MESSAGE,
+    hint: ADD_GATE_BLOCKED_HINT,
   };
 }

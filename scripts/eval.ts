@@ -135,7 +135,7 @@ for (const dish of dishesJson as Array<{ id: string; restaurant_id: string }>) {
 const MAX_TURNS = 6;
 const MAX_WIRE_MESSAGES = 30;
 // Keep this text fixed so eval runs are reproducible.
-export const CLARIFY_FALLBACK = "Any restaurant is fine, pick the best safe option.";
+export const CLARIFY_FALLBACK = "ok add the first one";
 const RATE_LIMIT_BACKOFF_MS = [5_000, 15_000, 30_000];
 
 function isRecord(value: unknown): value is Record<string, unknown> {

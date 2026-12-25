@@ -31,7 +31,13 @@ import {
   sanitizeModelToolSchema,
   trimHistory,
 } from "@/lib/agent-policy";
-import { gateAddToCart, gatePlaceOrder, inspectConversation, type PendingPreview } from "@/lib/confirmation-gate";
+import {
+  gateAddToCart,
+  gatePlaceOrder,
+  inspectConversation,
+  recordBlockedAddDish,
+  type PendingPreview,
+} from "@/lib/confirmation-gate";
 import type {
   CartState,
   ChatEvent,
@@ -243,6 +249,7 @@ export async function POST(req: Request) {
           let turnHadToolCalls = false;
           const turnToolResults: unknown[] = [];
           const addAttempts = new Set<string>();
+          let blockedAddDishes = new Set<string>();
           const turnDishes = new Map<string, string>();
 
           const tools: ToolSet = {};
@@ -262,14 +269,19 @@ export async function POST(req: Request) {
                 send({ type: "tool-call", id: toolId, name: def.name, args: toolArgs });
 
                 if (def.name === "add_to_cart") {
+                  const dishId = typeof toolArgs.dish_id === "string" ? toolArgs.dish_id : undefined;
                   const addGate = gateAddToCart({
-                    dishId: typeof toolArgs.dish_id === "string" ? toolArgs.dish_id : undefined,
+                    dishId,
                     latestUserMessage,
                     messages: incoming,
                     turnDishes,
                   });
                   if (!addGate.allow) {
-                    const data = { error: addGate.code, message: addGate.message, hint: addGate.hint };
+                    const blocked = recordBlockedAddDish(blockedAddDishes, dishId);
+                    blockedAddDishes = blocked.blockedDishes;
+                    const data = blocked.repeated
+                      ? blocked.error
+                      : { error: addGate.code, message: addGate.message, hint: addGate.hint };
                     send({
                       type: "tool-result",
                       id: toolId,
