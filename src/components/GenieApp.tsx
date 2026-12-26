@@ -18,6 +18,7 @@ import type {
 } from "@/lib/chat-types";
 
 const TOKEN_KEY = "twiggy_genie_token";
+const SIDEBAR_PREF_KEY = "twiggy_genie_sidebar_open";
 const MAX_WIRE_MESSAGES = 30;
 
 function readStoredToken(): string | null {
@@ -39,6 +40,25 @@ function storeToken(token: string): void {
 function clearStoredToken(): void {
   try {
     window.localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // Ignore blocked storage.
+  }
+}
+
+function readSidebarPreference(): boolean | null {
+  try {
+    const stored = window.localStorage.getItem(SIDEBAR_PREF_KEY);
+    if (stored === "open") return true;
+    if (stored === "closed") return false;
+  } catch {
+    // Storage can be blocked; fall back to the default.
+  }
+  return null;
+}
+
+function storeSidebarPreference(open: boolean): void {
+  try {
+    window.localStorage.setItem(SIDEBAR_PREF_KEY, open ? "open" : "closed");
   } catch {
     // Ignore blocked storage.
   }
@@ -152,9 +172,28 @@ export default function GenieApp() {
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [order, setOrder] = useState<OrderState | null>(null);
   const [needsSecondConfirm, setNeedsSecondConfirm] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
+  const [isDesktop, setIsDesktop] = useState(false);
+  const [startInAuth, setStartInAuth] = useState(false);
 
   const streamingRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const sidebarToggleRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    const storedPreference = readSidebarPreference();
+    if (storedPreference !== null) setDesktopSidebarOpen(storedPreference);
+    const desktopQuery = window.matchMedia("(min-width: 1024px)");
+    setIsDesktop(desktopQuery.matches);
+    const onViewportChange = (event: MediaQueryListEvent) => {
+      setIsDesktop(event.matches);
+      if (event.matches) setSidebarOpen(false);
+    };
+    desktopQuery.addEventListener("change", onViewportChange);
+    return () => desktopQuery.removeEventListener("change", onViewportChange);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -247,7 +286,99 @@ export default function GenieApp() {
     setNotice(null);
     setBootError(null);
     setReady(true);
+    setStartInAuth(false);
   }, [resetSessionState]);
+
+  const closeSidebar = useCallback(() => {
+    setSidebarOpen(false);
+    sidebarToggleRef.current?.focus();
+  }, []);
+
+  const toggleSidebar = useCallback(() => {
+    if (window.matchMedia("(min-width: 1024px)").matches) {
+      const next = !desktopSidebarOpen;
+      setDesktopSidebarOpen(next);
+      storeSidebarPreference(next);
+      return;
+    }
+    setSidebarOpen((current) => !current);
+    sidebarToggleRef.current?.focus();
+  }, [desktopSidebarOpen]);
+
+  const handleNewChat = useCallback(() => {
+    // Stop the live stream before clearing so a late reply cannot land in the new chat.
+    abortRef.current?.abort();
+    abortRef.current = null;
+    streamingRef.current = false;
+    setStreaming(false);
+    setMessages([]);
+    setError(null);
+    setMeta(null);
+    setPreview(null);
+    setNeedsSecondConfirm(false);
+    setSidebarOpen(false);
+    window.setTimeout(() => {
+      document.getElementById("chat-input")?.focus({ preventScroll: true });
+    }, 0);
+  }, []);
+
+  const handleLogout = useCallback(() => {
+    setSidebarOpen(false);
+    handleNewProfile();
+    setStartInAuth(false);
+  }, [handleNewProfile]);
+
+  const handleSwitchProfile = useCallback(() => {
+    setSidebarOpen(false);
+    handleNewProfile();
+    setStartInAuth(true);
+  }, [handleNewProfile]);
+
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const sidebar = sidebarRef.current;
+    if (!sidebar) return;
+    const getFocusable = () =>
+      Array.from(
+        sidebar.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((element) => {
+        if (element.getClientRects().length === 0) return false;
+        const style = window.getComputedStyle(element);
+        return style.visibility !== "hidden" && style.display !== "none";
+      });
+
+    getFocusable()[0]?.focus();
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setSidebarOpen(false);
+        sidebarToggleRef.current?.focus();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const focusable = getFocusable();
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!first || !last) return;
+      if (!sidebar.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [sidebarOpen]);
 
   const sessionExpired = useCallback(() => {
     clearStoredToken();
@@ -256,6 +387,7 @@ export default function GenieApp() {
     setUser(null);
     setNotice("Your session expired. Create a new profile to continue.");
     setReady(true);
+    setStartInAuth(false);
   }, [resetSessionState]);
 
   const handleAuthed = useCallback(
@@ -267,6 +399,7 @@ export default function GenieApp() {
       setNotice(null);
       setBootError(null);
       setReady(true);
+      setStartInAuth(false);
       void refreshCart(newToken);
     },
     [refreshCart, resetSessionState],
@@ -588,9 +721,27 @@ export default function GenieApp() {
     };
   }, [activeOrderId, activeOrderStatus, token]);
 
+  const sidebarVisible = isDesktop ? desktopSidebarOpen : sidebarOpen;
+
   return (
     <div className="genie-app">
       <header className="app-header">
+        {token && user ? (
+          <button
+            ref={sidebarToggleRef}
+            type="button"
+            className="menu-btn"
+            aria-label={sidebarVisible ? "Close sidebar" : "Open sidebar"}
+            aria-controls="app-sidebar"
+            aria-expanded={sidebarVisible}
+            onClick={toggleSidebar}
+          >
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false">
+              <rect x="3" y="4" width="18" height="16" rx="2" fill="none" stroke="currentColor" strokeWidth="2" />
+              <path d="M9 4v16" fill="none" stroke="currentColor" strokeWidth="2" />
+            </svg>
+          </button>
+        ) : null}
         <div className="brand">
           <span className="brand-mark" aria-hidden="true">
             TG
@@ -600,11 +751,6 @@ export default function GenieApp() {
             <p>Food that fits you.</p>
           </div>
         </div>
-        {token ? (
-          <button type="button" className="ghost-btn" onClick={handleNewProfile}>
-            New profile
-          </button>
-        ) : null}
       </header>
 
       <main className="app-main">
@@ -629,9 +775,65 @@ export default function GenieApp() {
             </div>
           </section>
         ) : !token || !user ? (
-          <Onboarding onDone={handleAuthed} notice={notice} />
+          <Onboarding
+            onDone={handleAuthed}
+            notice={notice}
+            initialView={startInAuth ? "auth" : "landing"}
+          />
         ) : (
-          <div className="workspace">
+          <div className={`workspace${desktopSidebarOpen ? "" : " workspace-sidebar-collapsed"}`}>
+            <aside
+              id="app-sidebar"
+              ref={sidebarRef}
+              className={`app-sidebar ${sidebarOpen ? "app-sidebar-open" : ""}`}
+              aria-label="Chat sidebar"
+            >
+              <div className="sidebar-head">
+                <button type="button" className="primary-btn sidebar-new-chat" onClick={handleNewChat}>
+                  New chat
+                </button>
+                <button
+                  type="button"
+                  className="sidebar-close"
+                  aria-label="Close chat menu"
+                  onClick={closeSidebar}
+                >
+                  Close
+                </button>
+              </div>
+
+              <section className="sidebar-history" aria-labelledby="sidebar-history-title">
+                <h2 id="sidebar-history-title" className="sidebar-heading">
+                  Chat history
+                </h2>
+                <p className="muted-copy sidebar-empty">No chats yet. Saved chats will appear here.</p>
+              </section>
+
+              <section className="sidebar-profile" aria-label="Your profile">
+                <div>
+                  <p className="eyebrow">Your profile</p>
+                  <p className="profile-line">
+                    <strong>{user.diet}</strong> · {user.city}
+                  </p>
+                </div>
+                <div className="sidebar-actions">
+                  <button type="button" className="secondary-btn" onClick={handleSwitchProfile}>
+                    Switch profile
+                  </button>
+                  <button type="button" className="secondary-btn" onClick={handleLogout}>
+                    Log out
+                  </button>
+                </div>
+              </section>
+            </aside>
+            {sidebarOpen ? (
+              <button
+                type="button"
+                className="sidebar-backdrop"
+                aria-label="Close chat menu"
+                onClick={closeSidebar}
+              />
+            ) : null}
             <ChatPanel
               messages={messages}
               busy={streaming}

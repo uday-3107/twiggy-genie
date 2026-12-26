@@ -36,6 +36,7 @@ function ToolChip({ tool }: { tool: ToolEvent }) {
   const [open, setOpen] = useState(false);
   const status = toolStatus(tool);
   const statusLabel = status === "running" ? "running" : status === "error" ? "error" : "done";
+  const detailsId = `tool-details-${tool.id}`;
 
   return (
     <div className={`tool-chip tool-chip-${status}`}>
@@ -43,6 +44,8 @@ function ToolChip({ tool }: { tool: ToolEvent }) {
         type="button"
         className="tool-chip-head"
         aria-expanded={open}
+        aria-controls={detailsId}
+        aria-label={`${tool.name}, ${statusLabel}. ${open ? "Hide details" : "Show details"}`}
         onClick={() => setOpen((current) => !current)}
       >
         <span className={`tool-dot tool-dot-${status}`} aria-hidden="true" />
@@ -52,20 +55,18 @@ function ToolChip({ tool }: { tool: ToolEvent }) {
           {open ? "Hide" : "Show"}
         </span>
       </button>
-      {open ? (
-        <div className="tool-details">
-          <div>
-            <p className="tool-label">Arguments</p>
-            <pre>{previewJson(tool.args)}</pre>
-          </div>
-          {tool.result !== undefined ? (
-            <div>
-              <p className="tool-label">Result</p>
-              <pre>{previewJson(tool.result)}</pre>
-            </div>
-          ) : null}
+      <div id={detailsId} className="tool-details" hidden={!open}>
+        <div>
+          <p className="tool-label">Arguments</p>
+          <pre>{previewJson(tool.args)}</pre>
         </div>
-      ) : null}
+        {tool.result !== undefined ? (
+          <div>
+            <p className="tool-label">Result</p>
+            <pre>{previewJson(tool.result)}</pre>
+          </div>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -112,7 +113,7 @@ export default function ChatPanel({ messages, busy, error, meta, onSend, onSugge
             </div>
             <h2>What are you hungry for?</h2>
             <p>Tell Genie your mood, budget or a dish name. It checks your diet and allergies before suggesting food.</p>
-            <div className="suggestion-row">
+            <div className="suggestion-row" aria-label="Suggested prompts">
               {SUGGESTIONS.map((suggestion) => (
                 <button
                   key={suggestion}
@@ -131,8 +132,7 @@ export default function ChatPanel({ messages, busy, error, meta, onSend, onSugge
         <div className="messages" aria-live="polite" aria-busy={busy}>
           {messages.map((message) => {
             const toolCalls = message.toolCalls ?? [];
-            const thinking =
-              busy && message.role === "assistant" && !message.content && toolCalls.length === 0;
+            const thinking = busy && message.role === "assistant" && !message.content;
             return (
               <article key={message.id} className={`message-row message-${message.role}`}>
                 <div className={`bubble bubble-${message.role}`}>
@@ -187,6 +187,7 @@ export default function ChatPanel({ messages, busy, error, meta, onSend, onSugge
             value={draft}
             rows={1}
             maxLength={4000}
+            enterKeyHint="send"
             placeholder={busy ? "Genie is replying..." : "Ask Genie to find food or manage your order..."}
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={handleKeyDown}

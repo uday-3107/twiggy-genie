@@ -55,7 +55,7 @@ function ItemsList({
   busy?: boolean;
 }) {
   if (!items || items.length === 0) {
-    return <p className="muted-copy">No items yet.</p>;
+    return <p className="muted-copy">No items to show yet.</p>;
   }
   return (
     <ul className="item-list">
@@ -95,13 +95,13 @@ function ItemsList({
 function OrderTracker({ order }: { order: OrderState }) {
   if (order.status === "CANCELLED") {
     return (
-      <div className="order-panel">
+      <section className="order-panel" aria-label="Order status">
         <div className="order-head">
           <h3>Order {order.order_id ?? order.id}</h3>
           <span className="status-pill status-cancelled">Cancelled</span>
         </div>
         <p className="muted-copy">This order was cancelled. No delivery is on the way.</p>
-      </div>
+      </section>
     );
   }
 
@@ -112,7 +112,7 @@ function OrderTracker({ order }: { order: OrderState }) {
   const delivered = order.status === "DELIVERED";
 
   return (
-    <div className="order-panel">
+    <section className="order-panel" aria-label="Order status">
       <div className="order-head">
         <h3>Order {order.order_id ?? order.id}</h3>
         <span className={`status-pill ${delivered ? "status-delivered" : "status-live"}`}>
@@ -131,7 +131,12 @@ function OrderTracker({ order }: { order: OrderState }) {
               <span className="tracker-dot" aria-hidden="true">
                 {index < currentIndex ? "✓" : index + 1}
               </span>
-              <span className="tracker-label">{step.label}</span>
+              <span className="tracker-label">
+                <span className="sr-only">
+                  {state === "done" ? "Completed: " : state === "current" ? "Current step: " : "Upcoming: "}
+                </span>
+                {step.label}
+              </span>
             </li>
           );
         })}
@@ -150,7 +155,7 @@ function OrderTracker({ order }: { order: OrderState }) {
         {order.address ? <p>{order.address}</p> : null}
       </div>
       <ItemsList items={order.items} />
-    </div>
+    </section>
   );
 }
 
@@ -178,7 +183,7 @@ function ConfirmationCard({
       : "";
 
   return (
-    <div className="confirmation-card">
+    <section className="confirmation-card" aria-labelledby="confirmation-card-title">
       {extra ? (
         <div className="amber-banner" role="status">
           <strong>{bannerText}</strong>
@@ -190,7 +195,7 @@ function ConfirmationCard({
         </div>
       ) : null}
       <div className="card-head">
-        <h3>Review your order</h3>
+        <h3 id="confirmation-card-title">Review your order</h3>
         <span className="warn-pill">Confirm</span>
       </div>
       <p className="preview-restaurant">{preview.restaurant?.name ?? "Your cart"}</p>
@@ -217,7 +222,7 @@ function ConfirmationCard({
           Cancel
         </button>
       </div>
-    </div>
+    </section>
   );
 }
 
@@ -237,10 +242,11 @@ export default function SidePanel({
 
   useEffect(() => {
     if (!preview) return;
-    if (window.matchMedia("(max-width: 860px)").matches) setSheetOpen(true);
+    if (window.matchMedia("(max-width: 767px)").matches) setSheetOpen(true);
   }, [preview]);
 
   const cartTotal = cart?.total ?? 0;
+  const itemCount = cart?.items.reduce((sum, item) => sum + item.qty, 0) ?? 0;
   const chipLabel = preview
     ? `Review order · ${money(preview.total)}`
     : cart && cart.items.length > 0
@@ -253,12 +259,13 @@ export default function SidePanel({
       <button
         type="button"
         className="cart-chip"
+        aria-label={`${chipLabel}, ${itemCount} ${itemCount === 1 ? "item" : "items"}`}
         aria-expanded={sheetOpen}
         aria-controls="side-panel"
         onClick={() => setSheetOpen((open) => !open)}
       >
         <span>{chipLabel}</span>
-        <span className="cart-chip-count">{cart?.items.reduce((sum, item) => sum + item.qty, 0) ?? 0}</span>
+        <span className="cart-chip-count">{itemCount}</span>
       </button>
       {sheetOpen ? (
         <button
@@ -272,7 +279,12 @@ export default function SidePanel({
       <aside id="side-panel" className={`side-panel ${sheetOpen ? "side-panel-open" : ""}`} aria-label="Cart and order">
         <div className="sheet-head">
           <h2>Your order</h2>
-          <button type="button" className="sheet-close" onClick={() => setSheetOpen(false)}>
+          <button
+            type="button"
+            className="sheet-close"
+            aria-label="Close cart and order panel"
+            onClick={() => setSheetOpen(false)}
+          >
             Close
           </button>
         </div>
@@ -301,6 +313,12 @@ export default function SidePanel({
         ) : null}
 
         {order ? <OrderTracker order={order} /> : null}
+        {!order && !preview ? (
+          <section className="panel-card empty-panel" aria-label="Order status">
+            <p className="eyebrow">Order status</p>
+            <p className="muted-copy">No active order yet. When you place one, its progress will show here.</p>
+          </section>
+        ) : null}
 
         <section className="panel-card cart-card" aria-label="Cart">
           <div className="card-head">
@@ -343,7 +361,10 @@ export default function SidePanel({
               ) : null}
             </>
           ) : (
-            <p className="muted-copy">Your cart is empty. Ask Genie to find something you can eat.</p>
+            <div className="empty-state">
+              <p className="empty-state-title">Your cart is empty</p>
+              <p className="muted-copy">Ask Genie to find something you can eat, then add it here.</p>
+            </div>
           )}
         </section>
       </aside>
