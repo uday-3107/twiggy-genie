@@ -3,8 +3,8 @@
 Working log. Update at the end of every work session: what is done, what is in progress, what is next.
 
 ## Current focus
-- **Phase:** Day 6 complete — evals complete, docs update done
-- **Next:** Re-check eval intents 1 and 20 on Sunday; optional UI landing page after that
+- **Phase:** Day 6 complete — UI, evals and docs complete
+- **Next:** Re-check eval intents 1 and 20 on Sunday; final live order test; submission
 - **Working on:** nothing in progress
 - **Files in progress:** none
 
@@ -75,18 +75,27 @@ Working log. Update at the end of every work session: what is done, what is in p
 - [x] 93 tests passing, `npx tsc --noEmit` clean, `npm run build` passes
 
 ### Phase 4 (Day 6 — evals complete)
-- [x] 27-intent eval run `2026-12-26T02-36-39-453Z` (`eval-results/summary-2026-12-26.md`): 24/27 passed (88.9%), 24/26 (92.3%) excluding intent 5, 0 constraint violations, 2.48 average tool calls per intent, latency p50 1,521 ms / p95 3,598 ms, tokens 236,589 in / 7,664 out, cost 0 (Groq free tier)
+- [x] 27-intent eval run `2026-12-26T02-36-39-453Z` (`eval/results/2026-12-26T02-36-39-453Z.summary.md`): 24/27 passed (88.9%), 24/26 (92.3%) excluding intent 5, 0 constraint violations, 2.48 average tool calls per intent, latency p50 1,521 ms / p95 3,598 ms, tokens 236,589 in / 7,664 out, cost 0 (Groq free tier)
 - [x] Intents 1–27 of `data/intents.json` run; the other 13 were not run; no harness errors or rate-limited skips
 - [x] Model mix by turn: `gpt-oss-120b` 50.8%, `gpt-oss-20b` 39.3%, `qwen3.8-27b` 9.8%; `gpt-oss-120b` hit its 100 requests/day limit during the last batch, so later intents ran on weaker models
 - [x] Failures documented: intent 1 empty reply after `"spicy"` search (retry only ran after tool errors); intent 5 unattainable (Pune has no Paneer Biryani, kept visible); intent 20 add gate blocked `"ok add the first one"` because of U+202F narrow no-break spaces in dish names (Mumbai also has no dessert restaurant, which the reply did not say)
 - [x] Earlier runs: first 9 intents scored 33% because the eval fixed reply collided with the add gate (harness bug, fixed); second run scored 66.7% and exposed stripped model-facing schema bounds letting a rupee amount reach `max_price_band` and history summaries losing dish ids (both fixed)
 - [x] Fixes landed after the 27-intent run: empty-reply retry after empty search, shared Unicode-space normalizer (gate, reply guard, history summary, tool args), named-dish rule in the add gate, `search_restaurants` query description
-- [x] Docs updated: `README.md`, `memory.md`, `DECISIONS.md`
+- [x] Eval docs updated in `README.md`, `memory.md` and `DECISIONS.md` after the 27-intent run
 - [ ] Re-check eval intents 1 and 20 pending on Sunday; no result reported yet
+
+### UI polish and docs (done, live-verified)
+- [x] Signed-out landing story page (hero, "A familiar night", real-dish example conversation, stats, how it works, four locks, MCP note, closing CTA) and separate auth view opened by Start ordering / Log in
+- [x] Signed-in full-height workspace with collapsible sidebar (New chat, history, profile Switch profile / Log out), chat and order columns; sidebar drawer below 1024px, cart bottom sheet below 768px; desktop sidebar preference in `localStorage`; optional `initialView` prop for Switch profile
+- [x] Browser-only per-user chat history (`twiggy_genie_history_<userId>`, no shared fallback): max 10 chats/40 messages each, stores only role/text/tool name/status, saved after a reply completes, past chats read-only with banner "Past chat. Start a new chat to continue.", log out clears that user's history, not synced
+- [x] Landing stats are a static constant dated 26 Dec 2026 from run `2026-12-26T02-36-39-453Z`: 0 violations, 24 of 27 conversations, 120 restaurants and 3,000 dishes, 9 MCP tools; update if eval is rerun
+- [x] UI work finished and live-verified (landing/auth, shell/sidebar, responsive layouts, history caps/delete/clear, logout clears history, missing user id saves no key)
+- [x] Docs refreshed: `README.md` restructured (badges, TOC, grouped features, tree with eval summaries, verified tables, guardrails, decisions, testing, evals, limitations), `DECISIONS.md` UI/history entries, `memory.md` status; `ARCHITECTURE.md` left read-only with stale items reported
 
 ## Next up
 1. Re-check eval intents 1 and 20 on Sunday
-2. Optional UI landing page after that
+2. Final live order test
+3. Submission
 
 ## Open items
 - `GROQ_API_KEY`, `GROQ_MODELS`: needed for agent work; keep out of git
@@ -102,6 +111,8 @@ Working log. Update at the end of every work session: what is done, what is in p
 - `spice_level` has 0 values in the dataset, though the dataset README says 1 to 5
 - Intent 6 names "Spice House 7", which matches no restaurant exactly
 - Order insert happens after confirmation consume; a rare insert failure requires a new preview (single-use prevents double orders)
+- Landing stats are static from the 26 Dec 2026 eval run and must be updated if the eval is rerun
+- Chat history is browser-only `localStorage` per user id and read-only when reopened; not synced across browsers
 
 ## Decisions
 See `DECISIONS.md`.
