@@ -3,8 +3,8 @@
 Working log. Update at the end of every work session: what is done, what is in progress, what is next.
 
 ## Current focus
-- **Phase:** Day 5 complete and live
-- **Next:** Day 6 — evals (`scripts/eval.ts`)
+- **Phase:** Day 6 complete — evals complete, docs update done
+- **Next:** Re-check eval intents 1 and 20 on Sunday; optional UI landing page after that
 - **Working on:** nothing in progress
 - **Files in progress:** none
 
@@ -74,8 +74,19 @@ Working log. Update at the end of every work session: what is done, what is in p
 - [x] UI: Log in / Sign up toggle, per-item `Remove` and `Clear cart`, active order tracking
 - [x] 93 tests passing, `npx tsc --noEmit` clean, `npm run build` passes
 
+### Phase 4 (Day 6 — evals complete)
+- [x] 27-intent eval run `2026-12-26T02-36-39-453Z` (`eval-results/summary-2026-12-26.md`): 24/27 passed (88.9%), 24/26 (92.3%) excluding intent 5, 0 constraint violations, 2.48 average tool calls per intent, latency p50 1,521 ms / p95 3,598 ms, tokens 236,589 in / 7,664 out, cost 0 (Groq free tier)
+- [x] Intents 1–27 of `data/intents.json` run; the other 13 were not run; no harness errors or rate-limited skips
+- [x] Model mix by turn: `gpt-oss-120b` 50.8%, `gpt-oss-20b` 39.3%, `qwen3.8-27b` 9.8%; `gpt-oss-120b` hit its 100 requests/day limit during the last batch, so later intents ran on weaker models
+- [x] Failures documented: intent 1 empty reply after `"spicy"` search (retry only ran after tool errors); intent 5 unattainable (Pune has no Paneer Biryani, kept visible); intent 20 add gate blocked `"ok add the first one"` because of U+202F narrow no-break spaces in dish names (Mumbai also has no dessert restaurant, which the reply did not say)
+- [x] Earlier runs: first 9 intents scored 33% because the eval fixed reply collided with the add gate (harness bug, fixed); second run scored 66.7% and exposed stripped model-facing schema bounds letting a rupee amount reach `max_price_band` and history summaries losing dish ids (both fixed)
+- [x] Fixes landed after the 27-intent run: empty-reply retry after empty search, shared Unicode-space normalizer (gate, reply guard, history summary, tool args), named-dish rule in the add gate, `search_restaurants` query description
+- [x] Docs updated: `README.md`, `memory.md`, `DECISIONS.md`
+- [ ] Re-check eval intents 1 and 20 pending on Sunday; no result reported yet
+
 ## Next up
-1. Day 6: Evals (`scripts/eval.ts`)
+1. Re-check eval intents 1 and 20 on Sunday
+2. Optional UI landing page after that
 
 ## Open items
 - `GROQ_API_KEY`, `GROQ_MODELS`: needed for agent work; keep out of git

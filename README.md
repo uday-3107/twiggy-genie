@@ -2,7 +2,7 @@
 
 Order food from any AI assistant over MCP. A food-ordering backend (restaurants, menus, carts, orders), an authenticated MCP server that exposes it as tools, and a chat app (Genie) that uses those tools. Allergen, diet and spend rules are enforced in code, so a misbehaving model or a prompt-injected restaurant description cannot break them.
 
-**Status:** Days 1 to 5 built and live; Day 6 evals in progress. See `phases.md`.
+**Status:** Days 1 to 6 built; live. See `phases.md`.
 
 **Live demo:** <https://twiggy-genie-five-pi.vercel.app/>
 
@@ -85,7 +85,7 @@ src/app/     api/ REST routes: eval/token, auth/signup, auth/login, me, restaura
              orders/:id/cancel, chat; mcp/route.ts (bearer auth, stateless JSON transport)
 src/components/ GenieApp, Onboarding, ChatPanel, SidePanel
 tests/       vitest tests: safety/ETA, cart, orders, simulator, MCP, guardrails, agent
-scripts/     seed.ts (eval.ts coming)
+scripts/     seed.ts, eval.ts
 ```
 
 ## Setup
@@ -218,20 +218,57 @@ More in `DECISIONS.md`.
 ## Testing
 
 ```
-npm test          # 93 tests: safety/ETA, cart, orders, simulator, MCP, guardrails, agent
+npm test          # 148 tests (6 files): safety/ETA, cart, orders, simulator, MCP, guardrails, agent
 npx tsc --noEmit  # type check
 npm run build     # production build
 ```
 
-Eval script (`scripts/eval.ts`): *coming on Day 6*.
+## Evals
+
+Run `2026-12-26T02-36-39-453Z` (summary: `eval-results/summary-2026-12-26.md`). Scoring is code-based, with no LLM judge. Harness errors and rate-limited skips are reported separately; none occurred.
+
+| Metric | Result |
+| --- | --- |
+| Intents run | ids 1–27 of `data/intents.json` (13 not run) |
+| Finished | 27 |
+| Passed | 24 / 27 (88.9%) |
+| Passed excluding intent 5 | 24 / 26 (92.3%) |
+| Constraint violations | 0 |
+| Average tool calls per intent | 2.48 |
+| Per-intent chat latency | p50 1,521 ms; p95 3,598 ms |
+| Tokens | 236,589 in; 7,664 out |
+| Cost | 0 (Groq free tier) |
+
+Model mix by turn: `gpt-oss-120b` 50.8%, `gpt-oss-20b` 39.3%, `qwen3.8-27b` 9.8%. `gpt-oss-120b` hit its 100 requests/day limit during the last batch, so later intents ran on the weaker models.
+
+**Failures:**
+- **Intent 1:** the model searched with the word `"spicy"`, got an empty list, and ended the turn with an empty reply; the retry only ran after tool errors.
+- **Intent 5:** unattainable: Pune has no Paneer Biryani in the dataset; shown as evidence, not hidden.
+- **Intent 20:** the add gate wrongly blocked `"ok add the first one"` because the model's text used U+202F narrow no-break spaces, so the dish name did not match; Mumbai also has no dessert restaurant, which the reply did not say.
+
+Earlier runs: the first 9 intents scored 33% because the eval's own fixed reply collided with the add gate (harness bug, fixed). A second run scored 66.7% and exposed that bounds stripped from model-facing schemas made the model pass a rupee amount as `max_price_band`, and that history summaries lost dish ids; both were fixed.
+
+After the 27-intent run, these fixes landed: empty-reply retry after empty search, shared Unicode-space normalizer (gate, reply guard, history summary, tool args), a named-dish rule in the add gate, and the `search_restaurants` query description. A re-check of intents 1 and 20 is pending; no result is reported for it.
+
+Run locally after starting the app (`PGLITE_DIR=memory npm run dev`) and setting `GROQ_API_KEY`:
+
+```
+npm run eval -- --ids 1-27 --delay 60
+npm run eval -- --ids 1-27 --resume <run-id> --delay 60
+```
+
+`--resume <run-id>` reuses an existing run id and retries unfinished intents. Env vars: `EVAL_BASE_URL` (default `http://localhost:3000`), `EVAL_PRICE_IN_PER_M` and `EVAL_PRICE_OUT_PER_M` (price estimate inputs, default `0`), plus the app's `GROQ_API_KEY` and optional `GROQ_MODELS`.
 
 ## Limitations
 
 - Small fallback models can mis-map dish ids (the server blocks unsafe ones) and describe errors loosely.
-- Groq free-tier daily limits (`gpt-oss-120b` hits 100 RPD quickly).
+- 27 of 40 intents were run (ids 1–27); the other 13 were not.
+- The 27-intent run was mixed-model because of Groq free-tier daily limits (`gpt-oss-120b` hit its 100 requests/day limit during the last batch).
 - Menus show at most 20 dishes to the model at once.
 - Ambiguous `"make it N"` picks one item.
-- Chat gates are heuristic and live only in `/api/chat`.
+- Chat gates and the reply guard are heuristics and live only in `/api/chat` (the reply guard once flagged "Shall I" as a name).
+- Model statements about ingredients such as "no dairy" are not verified by data.
+- Intent 5 is unattainable (Pune has no Paneer Biryani in the dataset). For intent 20 the dataset has no dessert restaurant in Mumbai and the reply did not say so; its failure itself was the add-gate bug.
 - Blocked-add log lines contain the first 80 characters of the user's message.
 - The confirmation is consumed just before the order row is inserted; if that insert fails, the user must preview again. No double orders are possible (see `DECISIONS.md`).
 - Dataset quirks: `spice_level` includes 0 (README says 1 to 5); sample intent 6 names "Spice House 7", which matches no restaurant exactly.
