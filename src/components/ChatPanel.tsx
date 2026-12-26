@@ -8,6 +8,7 @@ type Props = {
   busy: boolean;
   error: string | null;
   meta: TurnDone | null;
+  readOnly?: boolean;
   onSend: (text: string) => void;
   onSuggestion: (text: string) => void;
 };
@@ -32,11 +33,23 @@ function toolStatus(tool: ToolEvent): "running" | "done" | "error" {
   return tool.status;
 }
 
-function ToolChip({ tool }: { tool: ToolEvent }) {
+function ToolChip({ tool, readOnly = false }: { tool: ToolEvent; readOnly?: boolean }) {
   const [open, setOpen] = useState(false);
   const status = toolStatus(tool);
   const statusLabel = status === "running" ? "running" : status === "error" ? "error" : "done";
   const detailsId = `tool-details-${tool.id}`;
+
+  if (readOnly) {
+    return (
+      <div className={`tool-chip tool-chip-${status}`}>
+        <div className="tool-chip-head tool-chip-head-static">
+          <span className={`tool-dot tool-dot-${status}`} aria-hidden="true" />
+          <span className="tool-name">{tool.name}</span>
+          <span className="tool-status">{statusLabel}</span>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className={`tool-chip tool-chip-${status}`}>
@@ -71,7 +84,15 @@ function ToolChip({ tool }: { tool: ToolEvent }) {
   );
 }
 
-export default function ChatPanel({ messages, busy, error, meta, onSend, onSuggestion }: Props) {
+export default function ChatPanel({
+  messages,
+  busy,
+  error,
+  meta,
+  readOnly = false,
+  onSend,
+  onSuggestion,
+}: Props) {
   const [draft, setDraft] = useState("");
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -84,14 +105,14 @@ export default function ChatPanel({ messages, busy, error, meta, onSend, onSugge
   }, [messages, busy, error]);
 
   useEffect(() => {
-    if (busy) return;
+    if (busy || readOnly) return;
     if (window.matchMedia("(pointer: fine)").matches) inputRef.current?.focus();
-  }, [busy]);
+  }, [busy, readOnly]);
 
   const submit = (event?: FormEvent) => {
     event?.preventDefault();
     const text = draft.trim();
-    if (!text || busy) return;
+    if (!text || busy || readOnly) return;
     setDraft("");
     onSend(text);
   };
@@ -105,6 +126,11 @@ export default function ChatPanel({ messages, busy, error, meta, onSend, onSugge
 
   return (
     <section className="chat-panel" aria-label="Chat with Twiggy Genie">
+      {readOnly ? (
+        <div className="chat-readonly-banner" role="status">
+          Past chat. Start a new chat to continue.
+        </div>
+      ) : null}
       <div className="chat-scroll" ref={scrollRef}>
         {messages.length === 0 ? (
           <div className="chat-empty">
@@ -119,8 +145,10 @@ export default function ChatPanel({ messages, busy, error, meta, onSend, onSugge
                   key={suggestion}
                   type="button"
                   className="suggestion-btn"
-                  disabled={busy}
-                  onClick={() => onSuggestion(suggestion)}
+                  disabled={busy || readOnly}
+                  onClick={() => {
+                    if (!readOnly) onSuggestion(suggestion);
+                  }}
                 >
                   {suggestion}
                 </button>
@@ -158,7 +186,7 @@ export default function ChatPanel({ messages, busy, error, meta, onSend, onSugge
                   {toolCalls.length > 0 ? (
                     <div className="tool-list" aria-label="Tool calls">
                       {toolCalls.map((tool) => (
-                        <ToolChip key={tool.id} tool={tool} />
+                        <ToolChip key={tool.id} tool={tool} readOnly={readOnly} />
                       ))}
                     </div>
                   ) : null}
@@ -170,7 +198,7 @@ export default function ChatPanel({ messages, busy, error, meta, onSend, onSugge
       </div>
 
       <div className="composer-wrap">
-        {error ? (
+        {!readOnly && error ? (
           <div className="chat-error" role="alert">
             <strong>Could not finish that reply.</strong>
             <span>{error}</span>
@@ -188,17 +216,23 @@ export default function ChatPanel({ messages, busy, error, meta, onSend, onSugge
             rows={1}
             maxLength={4000}
             enterKeyHint="send"
-            placeholder={busy ? "Genie is replying..." : "Ask Genie to find food or manage your order..."}
+            placeholder={
+              readOnly
+                ? "Start a new chat to continue..."
+                : busy
+                  ? "Genie is replying..."
+                  : "Ask Genie to find food or manage your order..."
+            }
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={handleKeyDown}
-            disabled={busy}
+            disabled={busy || readOnly}
           />
-          <button type="submit" className="send-btn" disabled={busy || !draft.trim()}>
-            {busy ? "Sending..." : "Send"}
+          <button type="submit" className="send-btn" disabled={busy || readOnly || !draft.trim()}>
+            {busy && !readOnly ? "Sending..." : "Send"}
           </button>
         </form>
 
-        {meta ? (
+        {!readOnly && meta ? (
           <p className="chat-meta">
             Answered by {meta.model} in {(meta.latency_ms / 1000).toFixed(1)}s · {meta.requests} model{" "}
             {meta.requests === 1 ? "request" : "requests"} · {meta.usage.total_tokens.toLocaleString("en-IN")} tokens

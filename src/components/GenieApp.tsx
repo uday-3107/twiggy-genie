@@ -19,7 +19,11 @@ import type {
 
 const TOKEN_KEY = "twiggy_genie_token";
 const SIDEBAR_PREF_KEY = "twiggy_genie_sidebar_open";
+const HISTORY_KEY_PREFIX = "twiggy_genie_history_";
 const MAX_WIRE_MESSAGES = 30;
+const MAX_HISTORY_CHATS = 10;
+const MAX_HISTORY_MESSAGES = 40;
+const HISTORY_TITLE_MAX = 40;
 
 function readStoredToken(): string | null {
   try {
@@ -80,6 +84,205 @@ function newId(): string {
   } catch {
     return `id_${Date.now()}_${Math.random().toString(36).slice(2)}`;
   }
+}
+
+type StoredHistoryTool = {
+  name: string;
+  status: ToolEvent["status"];
+};
+
+type StoredHistoryMessage = {
+  role: "user" | "assistant";
+  text: string;
+  toolCalls?: StoredHistoryTool[];
+};
+
+type StoredChat = {
+  id: string;
+  title: string;
+  updatedAt: number;
+  messages: StoredHistoryMessage[];
+};
+
+const SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+function historyKeyForUser(userId: string | null | undefined): string | null {
+  if (typeof userId !== "string") return null;
+  const id = userId.trim();
+  if (!id) return null;
+  return `${HISTORY_KEY_PREFIX}${id}`;
+}
+
+function normalizeToolStatus(value: unknown): StoredHistoryTool["status"] | null {
+  return value === "running" || value === "done" || value === "error" ? value : null;
+}
+
+function normalizeStoredMessage(value: unknown): StoredHistoryMessage | null {
+  if (!isRecord(value)) return null;
+  if (value.role !== "user" && value.role !== "assistant") return null;
+  if (typeof value.text !== "string") return null;
+  const message: StoredHistoryMessage = { role: value.role, text: value.text };
+  if (Array.isArray(value.toolCalls)) {
+    const toolCalls: StoredHistoryTool[] = [];
+    for (const tool of value.toolCalls) {
+      if (!isRecord(tool) || typeof tool.name !== "string") continue;
+      const status = normalizeToolStatus(tool.status);
+      if (!status) continue;
+      toolCalls.push({ name: tool.name, status });
+    }
+    if (toolCalls.length > 0) message.toolCalls = toolCalls;
+  }
+  return message;
+}
+
+function normalizeStoredChat(value: unknown): StoredChat | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.id !== "string" || value.id.length === 0) return null;
+  if (
+    typeof value.updatedAt !== "number" ||
+    !Number.isFinite(value.updatedAt) ||
+    Number.isNaN(new Date(value.updatedAt).getTime())
+  ) {
+    return null;
+  }
+  if (!Array.isArray(value.messages)) return null;
+  const normalizedMessages: StoredHistoryMessage[] = [];
+  for (const item of value.messages) {
+    const message = normalizeStoredMessage(item);
+    if (message) normalizedMessages.push(message);
+  }
+  const messages = normalizedMessages.slice(-MAX_HISTORY_MESSAGES);
+  const firstUser = messages.find((message) => message.role === "user");
+  if (!firstUser) return null;
+  const title =
+    typeof value.title === "string" && value.title.trim().length > 0
+      ? value.title.trim()
+      : firstUser.text.trim();
+  if (!title) return null;
+  return {
+    id: value.id,
+    title: title.slice(0, HISTORY_TITLE_MAX),
+    updatedAt: value.updatedAt,
+    messages,
+  };
+}
+
+function readChatHistory(userId: string | null | undefined): StoredChat[] {
+  const key = historyKeyForUser(userId);
+  if (!key) return [];
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const chats: StoredChat[] = [];
+    for (const item of parsed) {
+      const chat = normalizeStoredChat(item);
+      if (chat) chats.push(chat);
+    }
+    chats.sort((a, b) => b.updatedAt - a.updatedAt);
+    return chats.slice(0, MAX_HISTORY_CHATS);
+  } catch {
+    return [];
+  }
+}
+
+function sanitizeChatForStorage(chat: StoredChat): StoredChat {
+  return {
+    id: chat.id,
+    title: chat.title.slice(0, HISTORY_TITLE_MAX),
+    updatedAt: chat.updatedAt,
+    messages: chat.messages.slice(-MAX_HISTORY_MESSAGES).map((message) => {
+      const stored: StoredHistoryMessage = { role: message.role, text: message.text };
+      if (message.toolCalls && message.toolCalls.length > 0) {
+        stored.toolCalls = message.toolCalls.map((tool) => ({ name: tool.name, status: tool.status }));
+      }
+      return stored;
+    }),
+  };
+}
+
+function writeChatHistory(userId: string | null | undefined, chats: StoredChat[]): void {
+  const key = historyKeyForUser(userId);
+  if (!key) return;
+  try {
+    const payload = chats.slice(0, MAX_HISTORY_CHATS).map(sanitizeChatForStorage);
+    window.localStorage.setItem(key, JSON.stringify(payload));
+  } catch {
+    // Storage can be blocked or full; keep using the in-memory list.
+  }
+}
+
+function clearChatHistory(userId: string | null | undefined): void {
+  const key = historyKeyForUser(userId);
+  if (!key) return;
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Ignore blocked storage.
+  }
+}
+
+function toolStatusForStorage(tool: ToolEvent): StoredHistoryTool["status"] {
+  if (tool.isError) return "error";
+  return tool.status;
+}
+
+function toStoredHistoryMessages(messages: UiMessage[]): StoredHistoryMessage[] {
+  const storedMessages: StoredHistoryMessage[] = [];
+  for (const message of messages) {
+    const stored: StoredHistoryMessage = { role: message.role, text: message.content };
+    const toolCalls = (message.toolCalls ?? []).map((tool) => ({
+      name: tool.name,
+      status: toolStatusForStorage(tool),
+    }));
+    if (toolCalls.length > 0) stored.toolCalls = toolCalls;
+    if (message.role === "assistant" && stored.text.trim().length === 0 && !stored.toolCalls) continue;
+    if (message.role === "user" && stored.text.trim().length === 0) continue;
+    storedMessages.push(stored);
+  }
+  return storedMessages.slice(-MAX_HISTORY_MESSAGES);
+}
+
+function toUiHistoryMessages(chat: StoredChat): UiMessage[] {
+  return chat.messages.map((message, messageIndex) => ({
+    id: `history-${chat.id}-${messageIndex}`,
+    role: message.role,
+    content: message.text,
+    ...(message.toolCalls && message.toolCalls.length > 0
+      ? {
+          toolCalls: message.toolCalls.map((tool, toolIndex) => ({
+            id: `history-${chat.id}-${messageIndex}-${toolIndex}`,
+            name: tool.name,
+            args: undefined,
+            status: tool.status,
+            ...(tool.status === "error" ? { isError: true } : {}),
+          })),
+        }
+      : {}),
+  }));
+}
+
+function formatChatTime(timestamp: number, now = new Date()): string {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return "";
+  const hours24 = date.getHours();
+  const hours12 = hours24 % 12 || 12;
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  const time = `${hours12}:${minutes} ${hours24 >= 12 ? "PM" : "AM"}`;
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) return `Today ${time}`;
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  const isYesterday =
+    date.getFullYear() === yesterday.getFullYear() &&
+    date.getMonth() === yesterday.getMonth() &&
+    date.getDate() === yesterday.getDate();
+  if (isYesterday) return `Yesterday ${time}`;
+  const year = date.getFullYear() !== now.getFullYear() ? ` ${date.getFullYear()}` : "";
+  return `${date.getDate()} ${SHORT_MONTHS[date.getMonth()]}${year}, ${time}`;
 }
 
 function toWireMessages(messages: UiMessage[]): ChatMessage[] {
@@ -176,9 +379,13 @@ export default function GenieApp() {
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
   const [isDesktop, setIsDesktop] = useState(false);
   const [startInAuth, setStartInAuth] = useState(false);
+  const [chats, setChats] = useState<StoredChat[]>([]);
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
+  const [pastChatId, setPastChatId] = useState<string | null>(null);
 
   const streamingRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
+  const pendingHistorySaveRef = useRef(false);
   const sidebarRef = useRef<HTMLElement | null>(null);
   const sidebarToggleRef = useRef<HTMLButtonElement | null>(null);
 
@@ -194,6 +401,12 @@ export default function GenieApp() {
     desktopQuery.addEventListener("change", onViewportChange);
     return () => desktopQuery.removeEventListener("change", onViewportChange);
   }, []);
+
+  useEffect(() => {
+    setChats(readChatHistory(user?.id));
+    setActiveChatId(null);
+    setPastChatId(null);
+  }, [user?.id]);
 
   useEffect(() => {
     let cancelled = false;
@@ -268,6 +481,7 @@ export default function GenieApp() {
     abortRef.current?.abort();
     abortRef.current = null;
     streamingRef.current = false;
+    pendingHistorySaveRef.current = false;
     setStreaming(false);
     setMessages([]);
     setError(null);
@@ -276,6 +490,9 @@ export default function GenieApp() {
     setPreview(null);
     setOrder(null);
     setNeedsSecondConfirm(false);
+    setChats([]);
+    setActiveChatId(null);
+    setPastChatId(null);
   }, []);
 
   const handleNewProfile = useCallback(() => {
@@ -310,23 +527,92 @@ export default function GenieApp() {
     abortRef.current?.abort();
     abortRef.current = null;
     streamingRef.current = false;
+    pendingHistorySaveRef.current = false;
     setStreaming(false);
     setMessages([]);
     setError(null);
     setMeta(null);
     setPreview(null);
     setNeedsSecondConfirm(false);
+    setActiveChatId(null);
+    setPastChatId(null);
     setSidebarOpen(false);
     window.setTimeout(() => {
       document.getElementById("chat-input")?.focus({ preventScroll: true });
     }, 0);
   }, []);
 
+  const handleOpenChat = useCallback(
+    (chatId: string) => {
+      if (pastChatId === chatId) {
+        setSidebarOpen(false);
+        return;
+      }
+      if (!pastChatId && activeChatId === chatId) {
+        setSidebarOpen(false);
+        return;
+      }
+      const chat = chats.find((item) => item.id === chatId);
+      if (!chat) return;
+
+      // Opening a past chat leaves any live stream; it is no longer the active chat.
+      abortRef.current?.abort();
+      abortRef.current = null;
+      streamingRef.current = false;
+      pendingHistorySaveRef.current = false;
+      setStreaming(false);
+      setMessages(toUiHistoryMessages(chat));
+      setError(null);
+      setMeta(null);
+      setPreview(null);
+      setNeedsSecondConfirm(false);
+      setActiveChatId(null);
+      setPastChatId(chat.id);
+      setSidebarOpen(false);
+    },
+    [activeChatId, chats, pastChatId],
+  );
+
+  const handleDeleteChat = useCallback(
+    (chatId: string) => {
+      const nextChats = chats.filter((chat) => chat.id !== chatId);
+      setChats(nextChats);
+      writeChatHistory(user?.id, nextChats);
+      if (activeChatId === chatId) setActiveChatId(null);
+      if (pastChatId === chatId) {
+        pendingHistorySaveRef.current = false;
+        setPastChatId(null);
+        setMessages([]);
+        setError(null);
+        setMeta(null);
+        setPreview(null);
+        setNeedsSecondConfirm(false);
+      }
+    },
+    [activeChatId, chats, pastChatId, user?.id],
+  );
+
+  const handleClearHistory = useCallback(() => {
+    clearChatHistory(user?.id);
+    pendingHistorySaveRef.current = false;
+    setChats([]);
+    setActiveChatId(null);
+    if (pastChatId) {
+      setPastChatId(null);
+      setMessages([]);
+      setError(null);
+      setMeta(null);
+      setPreview(null);
+      setNeedsSecondConfirm(false);
+    }
+  }, [pastChatId, user?.id]);
+
   const handleLogout = useCallback(() => {
+    clearChatHistory(user?.id);
     setSidebarOpen(false);
     handleNewProfile();
     setStartInAuth(false);
-  }, [handleNewProfile]);
+  }, [handleNewProfile, user?.id]);
 
   const handleSwitchProfile = useCallback(() => {
     setSidebarOpen(false);
@@ -532,7 +818,7 @@ export default function GenieApp() {
   const handleSend = useCallback(
     async (rawText: string) => {
       const text = rawText.trim();
-      if (!text || !token || streamingRef.current) return;
+      if (!text || !token || streamingRef.current || pastChatId) return;
 
       const userMessage: UiMessage = { id: newId(), role: "user", content: text };
       const assistantId = newId();
@@ -558,6 +844,7 @@ export default function GenieApp() {
 
       const controller = new AbortController();
       abortRef.current = controller;
+      let replyFinished = false;
 
       try {
         const response = await fetch("/api/chat", {
@@ -594,6 +881,7 @@ export default function GenieApp() {
         }
 
         await readSse(response.body, (event) => applyEvent(event, assistantId));
+        replyFinished = true;
       } catch (caught) {
         if (caught instanceof DOMException && caught.name === "AbortError") return;
         setError("We could not reach the assistant. Check your connection and try again.");
@@ -603,6 +891,7 @@ export default function GenieApp() {
           ),
         );
       } finally {
+        pendingHistorySaveRef.current = replyFinished;
         streamingRef.current = false;
         setStreaming(false);
         if (abortRef.current === controller) abortRef.current = null;
@@ -617,7 +906,7 @@ export default function GenieApp() {
         );
       }
     },
-    [applyEvent, messages, preview, sessionExpired, token],
+    [applyEvent, messages, pastChatId, preview, sessionExpired, token],
   );
 
   const handleConfirm = useCallback(() => {
@@ -721,6 +1010,33 @@ export default function GenieApp() {
     };
   }, [activeOrderId, activeOrderStatus, token]);
 
+  // Save only after an assistant turn has fully finished, never while streaming.
+  useEffect(() => {
+    if (!pendingHistorySaveRef.current || streaming) return;
+    pendingHistorySaveRef.current = false;
+    const userId = user?.id;
+    if (!userId) return;
+    const storedMessages = toStoredHistoryMessages(messages);
+    const firstUser = storedMessages.find((message) => message.role === "user");
+    if (!firstUser) return;
+    const existing = activeChatId ? chats.find((chat) => chat.id === activeChatId) : undefined;
+    const chatId = existing?.id ?? newId();
+    const title = (existing?.title ?? firstUser.text.trim()).slice(0, HISTORY_TITLE_MAX);
+    if (!title) return;
+    const chat: StoredChat = {
+      id: chatId,
+      title,
+      updatedAt: Date.now(),
+      messages: storedMessages,
+    };
+    const nextChats = [chat, ...chats.filter((item) => item.id !== chatId)].slice(0, MAX_HISTORY_CHATS);
+    writeChatHistory(userId, nextChats);
+    setChats(nextChats);
+    if (chatId !== activeChatId) setActiveChatId(chatId);
+  }, [activeChatId, chats, messages, streaming, user?.id]);
+
+  const pastChat = pastChatId ? chats.find((chat) => chat.id === pastChatId) ?? null : null;
+  const currentChatId = pastChat ? pastChat.id : activeChatId;
   const sidebarVisible = isDesktop ? desktopSidebarOpen : sidebarOpen;
 
   return (
@@ -803,10 +1119,49 @@ export default function GenieApp() {
               </div>
 
               <section className="sidebar-history" aria-labelledby="sidebar-history-title">
-                <h2 id="sidebar-history-title" className="sidebar-heading">
-                  Chat history
-                </h2>
-                <p className="muted-copy sidebar-empty">No chats yet. Saved chats will appear here.</p>
+                <div className="sidebar-history-head">
+                  <h2 id="sidebar-history-title" className="sidebar-heading">
+                    Chat history
+                  </h2>
+                  {chats.length > 0 ? (
+                    <button type="button" className="sidebar-clear-btn" onClick={handleClearHistory}>
+                      Clear history
+                    </button>
+                  ) : null}
+                </div>
+                {chats.length === 0 ? (
+                  <p className="muted-copy sidebar-empty">No chats yet. Saved chats will appear here.</p>
+                ) : (
+                  <ul className="chat-history-list">
+                    {chats.map((chat) => {
+                      const current = chat.id === currentChatId;
+                      return (
+                        <li
+                          key={chat.id}
+                          className={`chat-history-item${current ? " chat-history-item-current" : ""}`}
+                        >
+                          <button
+                            type="button"
+                            className="chat-history-open"
+                            aria-current={current ? "true" : undefined}
+                            onClick={() => handleOpenChat(chat.id)}
+                          >
+                            <span className="chat-history-title">{chat.title}</span>
+                            <span className="chat-history-time">{formatChatTime(chat.updatedAt)}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="chat-history-delete"
+                            aria-label={`Delete ${chat.title}`}
+                            onClick={() => handleDeleteChat(chat.id)}
+                          >
+                            Delete
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
               </section>
 
               <section className="sidebar-profile" aria-label="Your profile">
@@ -835,10 +1190,12 @@ export default function GenieApp() {
               />
             ) : null}
             <ChatPanel
+              key={pastChat ? `past-${pastChat.id}` : "live"}
               messages={messages}
-              busy={streaming}
-              error={error}
-              meta={meta}
+              busy={pastChat ? false : streaming}
+              error={pastChat ? null : error}
+              meta={pastChat ? null : meta}
+              readOnly={Boolean(pastChat)}
               onSend={(text) => void handleSend(text)}
               onSuggestion={(text) => void handleSend(text)}
             />
