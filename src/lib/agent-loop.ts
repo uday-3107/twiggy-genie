@@ -1,6 +1,10 @@
 import type { ModelMessage } from "ai";
 import type { Usage } from "./chat-types";
-import { EMPTY_REPLY_FALLBACK, emptyReplyRetryInstruction } from "./agent-policy";
+import {
+  EMPTY_REPLY_FALLBACK,
+  EMPTY_REPLY_NO_RESULTS_INSTRUCTION,
+  emptyReplyRetryInstruction,
+} from "./agent-policy";
 import { parseModels, runWithFallback, type FallbackEvent } from "./llm";
 
 export type AgentStepInfo = {
@@ -16,6 +20,7 @@ export type AgentStepResult = {
   usage: Usage;
   hasToolCalls: boolean;
   emptyReplyAfterToolError?: { errorMessage: string };
+  emptyReplyAfterToolCall?: { stateActionSummary?: string };
 };
 
 export type AgentLoopResult = {
@@ -89,14 +94,22 @@ export async function runAgentLoop(options: {
         stepUsage = addUsage(stepUsage, outcome.value.usage);
         const emptyAfterError =
           !outcome.value.hasToolCalls && outcome.value.emptyReplyAfterToolError !== undefined;
-        if (emptyAfterError && !retriedEmpty) {
+        const emptyAfterToolCall =
+          !outcome.value.hasToolCalls && outcome.value.emptyReplyAfterToolCall !== undefined;
+        const stateActionSummary =
+          outcome.value.emptyReplyAfterToolCall?.stateActionSummary;
+        // A successful state-changing tool keeps its deterministic summary and
+        // is never retried or replaced with the generic fallback.
+        if ((emptyAfterError || emptyAfterToolCall) && !stateActionSummary && !retriedEmpty) {
           const currentIndex = models.indexOf(outcome.model);
           const nextModels = currentIndex >= 0 ? models.slice(currentIndex + 1) : [];
           if (nextModels.length > 0) {
             retriedEmpty = true;
-            retryInstruction = emptyReplyRetryInstruction(
-              outcome.value.emptyReplyAfterToolError!.errorMessage,
-            );
+            retryInstruction = emptyAfterError
+              ? emptyReplyRetryInstruction(
+                  outcome.value.emptyReplyAfterToolError!.errorMessage,
+                )
+              : EMPTY_REPLY_NO_RESULTS_INSTRUCTION;
             options.onEmptyReplyRetry?.();
             attemptModels = nextModels;
             continue;
@@ -111,6 +124,10 @@ export async function runAgentLoop(options: {
     const { responseMessages, hasToolCalls } = outcome.value;
     if (!hasToolCalls && outcome.value.emptyReplyAfterToolError !== undefined) {
       emptyReplyFallback = EMPTY_REPLY_FALLBACK;
+    }
+    if (!hasToolCalls && outcome.value.emptyReplyAfterToolCall !== undefined) {
+      emptyReplyFallback =
+        outcome.value.emptyReplyAfterToolCall.stateActionSummary ?? EMPTY_REPLY_FALLBACK;
     }
     messages = [...messages, ...responseMessages];
     totalUsage = addUsage(totalUsage, stepUsage);

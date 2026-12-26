@@ -1,3 +1,5 @@
+import { normalizeText } from "./agent-policy";
+
 export type PendingPreview = {
   id: string;
   messageIndex: number;
@@ -242,8 +244,7 @@ const GATE_STOPWORDS = new Set([
 ]);
 
 function significantWords(text: string): string[] {
-  return text
-    .toLowerCase()
+  return normalizeText(text)
     .replace(/[^a-z0-9\s]/g, " ")
     .split(/\s+/)
     .filter((w) => w.length >= 2 && !GATE_STOPWORDS.has(w));
@@ -383,7 +384,7 @@ export function gateAddToCart(options: {
     };
   }
 
-  const text = options.latestUserMessage.trim();
+  const text = normalizeText(options.latestUserMessage);
   const dishWords = significantWords(dishName);
 
   // Word-share path: the dish name appears in any of the last 3 user messages.
@@ -400,10 +401,13 @@ export function gateAddToCart(options: {
   // Offered-dish path: the dish was named in one of the last 2 assistant messages.
   const assistantTexts = options.messages
     .filter((message) => message.role === "assistant")
-    .map((message) => message.content.trim());
-  const offeredInLastTwo = assistantTexts
-    .slice(-2)
-    .some((message) => message.toLowerCase().includes(dishName.toLowerCase()));
+    .map((message) => message.content);
+  const normalizedDishName = normalizeText(dishName);
+  const offeredInLastTwo =
+    normalizedDishName.length > 0 &&
+    assistantTexts
+      .slice(-2)
+      .some((message) => normalizeText(message).includes(normalizedDishName));
 
   if (!offeredInLastTwo) {
     logAddGateBlock({
@@ -413,6 +417,34 @@ export function gateAddToCart(options: {
       messages: options.messages,
       knownDishCount: knownDishes.size,
       reason: "offer_not_found",
+    });
+    return {
+      allow: false,
+      code: "invalid_input",
+      message: ADD_GATE_BLOCKED_MESSAGE,
+      hint: ADD_GATE_BLOCKED_HINT,
+    };
+  }
+
+  // If the user explicitly named a different known dish, this offered dish is
+  // not their choice even when both appeared in the same assistant list.
+  const userPadded = ` ${text} `;
+  const namesAnotherDish = [...knownDishes.values()].some((rawName) => {
+    const name = normalizeText(rawName);
+    return (
+      name.length > 0 &&
+      name !== normalizedDishName &&
+      userPadded.includes(` ${name} `)
+    );
+  });
+  if (namesAnotherDish) {
+    logAddGateBlock({
+      dishId,
+      dishName,
+      latestUserMessage: options.latestUserMessage,
+      messages: options.messages,
+      knownDishCount: knownDishes.size,
+      reason: "mismatch",
     });
     return {
       allow: false,

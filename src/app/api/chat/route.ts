@@ -516,17 +516,35 @@ export async function POST(req: Request) {
                   send({ type: "text", delta: guard.reply, replace: true });
                 }
               }
-              // The model produced no text and no tool call. Only retry/fallback
-              // when the most recent tool result in this turn was an error.
+              // The model produced no text and no tool call. If this turn made
+              // at least one tool call, recover with a summary, an error retry,
+              // or a no-results retry depending on what happened.
               let emptyReplyAfterToolError: { errorMessage: string } | undefined;
-              if (!hasToolCalls && stepText.trim().length === 0 && latestToolError !== null) {
-                emptyReplyAfterToolError = { errorMessage: latestToolError };
+              let emptyReplyAfterToolCall: { stateActionSummary?: string } | undefined;
+              if (
+                !hasToolCalls &&
+                stepText.trim().length === 0 &&
+                (turnToolCalls > 0 || turnHadToolCalls)
+              ) {
+                if (lastStateAction) {
+                  emptyReplyAfterToolCall = {
+                    stateActionSummary: formatStateToolSummary(
+                      lastStateAction.name,
+                      lastStateAction.result,
+                    ),
+                  };
+                } else if (latestToolError !== null) {
+                  emptyReplyAfterToolError = { errorMessage: latestToolError };
+                } else {
+                  emptyReplyAfterToolCall = {};
+                }
               }
               return {
                 responseMessages,
                 usage: normalizeUsage(await result.usage),
                 hasToolCalls,
                 ...(emptyReplyAfterToolError ? { emptyReplyAfterToolError } : {}),
+                ...(emptyReplyAfterToolCall ? { emptyReplyAfterToolCall } : {}),
               };
             } catch (error) {
               if (attemptHasOutput) {

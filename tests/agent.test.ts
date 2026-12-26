@@ -15,11 +15,13 @@ import {
   cleanToolArgs,
   compactToolResult,
   EMPTY_REPLY_FALLBACK,
+  EMPTY_REPLY_NO_RESULTS_INSTRUCTION,
   EMPTY_SEARCH_MEAL_HINT,
   emptyReplyRetryInstruction,
   formatStateToolSummary,
   guardFinalReply,
   nextLatestToolError,
+  normalizeText,
   previousAssistantWasInterrupted,
   REPLY_GUARD_FALLBACK,
   sanitizeModelToolSchema,
@@ -575,6 +577,34 @@ describe("low-token policy helpers", () => {
     expect(searchLine.indexOf("D0010")).toBeLessThan(searchLine.indexOf("D0001"));
   });
 
+  it("puts an offered dish first in a history summary even when the offer uses U+202F spaces", () => {
+    const line =
+      trimHistory([
+        { role: "user", content: "a dessert under 150" },
+        {
+          role: "assistant",
+          content: "Try Bhel\u202fPuri from Dosa\u202fCafe\u202f8.",
+          toolCalls: [
+            {
+              id: "menu-unicode-space",
+              name: "get_menu",
+              args: { restaurant_id: "R001" },
+              result: {
+                restaurant: { id: "R001", name: "Dosa Cafe 8" },
+                items: [
+                  { id: "D0001", name: "Vada Pav", price: 143, safe_for_you: true },
+                  { id: "D0002", name: "Bhel Puri", price: 114, safe_for_you: false },
+                ],
+              },
+              status: "done",
+              isError: false,
+            },
+          ],
+        },
+      ])[1]?.content ?? "";
+    expect(line.indexOf("D0002 Bhel Puri")).toBeLessThan(line.indexOf("D0001 Vada Pav"));
+  });
+
   it("caps menu summaries at 10 entries and 500 characters", () => {
     const dishes = Array.from({ length: 15 }, (_, index) => ({
       id: `D${index + 1}`,
@@ -745,6 +775,24 @@ describe("low-token policy helpers", () => {
     });
   });
 
+  it("normalizes Unicode spaces and zero-width characters in shared matching text", () => {
+    expect(normalizeText("  Bhel\u202fPuri\u200b  ")).toBe("bhel puri");
+    expect(normalizeText("Paneer\u00a0\u3000Tikka")).toBe("paneer tikka");
+    expect(normalizeText("Ａ\u202fB")).toBe("a b");
+  });
+
+  it("adds the category fallback hint and tighter search query description", () => {
+    expect(EMPTY_SEARCH_MEAL_HINT).toBe(
+      "No restaurant or dish matched. If the user named a specific restaurant, say it was not found. If the words describe a meal (lunch, light, spicy, jain, dinner), call search_restaurants again with no query, then get_menu and choose safe dishes. If the user asked for a category and nothing matches, tell them it isn't available. Do not substitute other food.",
+    );
+    const raw = z.toJSONSchema(SearchIn) as {
+      properties?: Record<string, { description?: string }>;
+    };
+    expect(raw.properties?.query?.description).toBe(
+      "Restaurant or dish name only. Never use flavours or meal words such as spicy, light, dinner or lunch.",
+    );
+  });
+
   it("normalizes add_to_cart keys for duplicate detection", () => {
     expect(addToCartKey({ dish_id: "D1" })).toBe("D1:1");
     expect(addToCartKey({ dish_id: " D1 ", qty: 1 })).toBe("D1:1");
@@ -872,6 +920,20 @@ describe("low-token policy helpers", () => {
       replaced: false,
       reply: "Paneer Tikka is a good choice from that menu.",
     });
+  });
+
+  it("keeps a no-tool reply whose dish name uses U+202F spaces when grounded", () => {
+    const reply = "Bhel\u202fPuri is a good choice from that menu.";
+    const result = guardFinalReply({
+      reply,
+      turnToolCalls: 0,
+      toolResults: [{ dishes: [{ name: "Bhel Puri", price: 114 }] }],
+      assistantMessages: ["I recommend Bhel\u202fPuri."],
+      userMessages: ["a dessert under 150"],
+      profileBudget: null,
+    });
+
+    expect(result).toEqual({ replaced: false, reply });
   });
 
   it('keeps a no-tool reply with "₹500 budget" grounded by the profile budget', () => {
@@ -1188,17 +1250,18 @@ describe("empty reply recovery", () => {
     expect(nextLatestToolError(null, true, {})).toBe("Tool call failed.");
   });
 
-  it("does not retry or fall back when a later tool result succeeded", async () => {
-    const calls: string[] = [];
+  it("retries once with the no-results instruction after a successful tool result and falls back", async () => {
+    const calls: Array<{ model: string; retryInstruction?: string }> = [];
     let latestToolError: string | null = null;
     let firstStep = true;
+    let retryEvents = 0;
 
     const result = await runAgentLoop({
       initialMessages: [{ role: "user", content: "add idli" }],
       models: ["model-a", "model-b"],
       maxSteps: 3,
-      runStep: async ({ model }) => {
-        calls.push(model);
+      runStep: async ({ model, retryInstruction }) => {
+        calls.push({ model, ...(retryInstruction ? { retryInstruction } : {}) });
         if (firstStep) {
           firstStep = false;
           latestToolError = nextLatestToolError(latestToolError, true, { message: "Invalid dish_id" });
@@ -1213,14 +1276,89 @@ describe("empty reply recovery", () => {
           responseMessages: [],
           usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 },
           hasToolCalls: false,
-          ...(latestToolError ? { emptyReplyAfterToolError: { errorMessage: latestToolError } } : {}),
+          ...(latestToolError
+            ? { emptyReplyAfterToolError: { errorMessage: latestToolError } }
+            : { emptyReplyAfterToolCall: {} }),
         };
+      },
+      onEmptyReplyRetry: () => {
+        retryEvents += 1;
       },
     });
 
-    expect(calls).toEqual(["model-a", "model-a"]);
+    expect(calls).toEqual([
+      { model: "model-a" },
+      { model: "model-a" },
+      { model: "model-b", retryInstruction: EMPTY_REPLY_NO_RESULTS_INSTRUCTION },
+    ]);
     expect(latestToolError).toBeNull();
-    expect(result.emptyReplyFallback).toBeUndefined();
+    expect(retryEvents).toBe(1);
+    expect(result.emptyReplyFallback).toBe(EMPTY_REPLY_FALLBACK);
+  });
+
+  it("retries once on the next model after an empty search result and falls back", async () => {
+    const calls: Array<{ model: string; retryInstruction?: string }> = [];
+    let retryEvents = 0;
+
+    const result = await runAgentLoop({
+      initialMessages: [{ role: "user", content: "a dessert under 150" }],
+      models: ["model-a", "model-b", "model-c"],
+      runStep: async ({ model, retryInstruction }) => {
+        calls.push({ model, ...(retryInstruction ? { retryInstruction } : {}) });
+        return {
+          responseMessages: [],
+          usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 },
+          hasToolCalls: false,
+          emptyReplyAfterToolCall: {},
+        };
+      },
+      onEmptyReplyRetry: () => {
+        retryEvents += 1;
+      },
+    });
+
+    expect(calls).toEqual([
+      { model: "model-a" },
+      { model: "model-b", retryInstruction: EMPTY_REPLY_NO_RESULTS_INSTRUCTION },
+    ]);
+    expect(calls[1]?.retryInstruction).toBe(
+      "The last tool call returned no results. Search again with a dish or restaurant name only, or ask the user one question.",
+    );
+    expect(retryEvents).toBe(1);
+    expect(result.emptyReplyFallback).toBe(EMPTY_REPLY_FALLBACK);
+    expect(result.requests).toBe(2);
+    expect(result.model).toBe("model-b");
+  });
+
+  it("keeps the state-action summary without retrying or using the generic fallback", async () => {
+    const calls: string[] = [];
+    let retryEvents = 0;
+    const summary = formatStateToolSummary("add_to_cart", {
+      items: [{ dish_id: "D0178", qty: 1 }],
+      total: 114,
+    });
+
+    const result = await runAgentLoop({
+      initialMessages: [{ role: "user", content: "add bhel puri" }],
+      models: ["model-a", "model-b"],
+      runStep: async ({ model }) => {
+        calls.push(model);
+        return {
+          responseMessages: [],
+          usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 },
+          hasToolCalls: false,
+          emptyReplyAfterToolCall: { stateActionSummary: summary },
+        };
+      },
+      onEmptyReplyRetry: () => {
+        retryEvents += 1;
+      },
+    });
+
+    expect(calls).toEqual(["model-a"]);
+    expect(retryEvents).toBe(0);
+    expect(result.emptyReplyFallback).toBe(summary);
+    expect(result.emptyReplyFallback).not.toBe(EMPTY_REPLY_FALLBACK);
   });
 });
 
@@ -1419,10 +1557,72 @@ describe("model-facing tool schema and arguments", () => {
     // Let the MCP server return its structured error for the empty required id.
     expect(MenuIn.safeParse(cleaned).success).toBe(false);
   });
+
+  it("replaces Unicode spaces in every string argument without lowercasing", () => {
+    const menuSchema = z.toJSONSchema(MenuIn) as Record<string, unknown>;
+    const cleaned = cleanToolArgs(
+      { restaurant_id: "R001", query: "Paneer\u202fTikka\u00a0Special" },
+      menuSchema,
+    );
+    expect(cleaned).toEqual({ restaurant_id: "R001", query: "Paneer Tikka Special" });
+  });
 });
 
 describe("add_to_cart gate transcript replays", () => {
   const idliDishes = new Map([["D0005", "Idli Sambar"]]);
+
+  it("allows Bhel Puri from the exact U+202F transcript", () => {
+    const messages: GateMessages = [
+      { role: "user", content: "a dessert under 150" },
+      {
+        role: "assistant",
+        content:
+          "Here are a few safe, vegetarian items under\u202f₹150 from Dosa\u202fCafe\u202f8:\n\n- Bhel\u202fPuri –\u202f₹114  \n- Vada\u202fPav –\u202f₹143  \n- Dabeli –\u202f₹143  \n\nWould you like to add any of these to your cart? (Just tell me the dish name and quantity.)",
+      },
+      { role: "user", content: "ok add the first one" },
+    ];
+    const turnDishes = new Map([
+      ["D0178", "Bhel Puri"],
+      ["D0179", "Vada Pav"],
+      ["D0180", "Dabeli"],
+    ]);
+    expect(
+      gateAddToCart({
+        dishId: "D0178",
+        latestUserMessage: "ok add the first one",
+        messages,
+        turnDishes,
+      }),
+    ).toEqual({ allow: true });
+  });
+
+  it("blocks a different listed dish that is not named in the message", () => {
+    const messages: GateMessages = [
+      { role: "user", content: "a dessert under 150" },
+      {
+        role: "assistant",
+        content:
+          "Here are a few safe, vegetarian items under\u202f₹150 from Dosa\u202fCafe\u202f8:\n\n- Bhel\u202fPuri –\u202f₹114  \n- Vada\u202fPav –\u202f₹143  \n- Dabeli –\u202f₹143  \n\nWould you like to add any of these to your cart? (Just tell me the dish name and quantity.)",
+      },
+      { role: "user", content: "ok add Bhel\u202fPuri" },
+    ];
+    const result = gateAddToCart({
+      dishId: "D0179",
+      latestUserMessage: "ok add Bhel\u202fPuri",
+      messages,
+      turnDishes: new Map([
+        ["D0178", "Bhel Puri"],
+        ["D0179", "Vada Pav"],
+        ["D0180", "Dabeli"],
+      ]),
+    });
+    expect(result).toMatchObject({
+      allow: false,
+      code: "invalid_input",
+      message: ADD_GATE_BLOCKED_MESSAGE,
+      hint: ADD_GATE_BLOCKED_HINT,
+    });
+  });
 
   it("allows Idli Sambar after order 2 idli, restaurant question, chaat hub 1", () => {
     const messages: GateMessages = [

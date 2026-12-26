@@ -6,7 +6,7 @@ export const MAX_HISTORY_TURNS = 3;
 // query that looks like a meal request, the compacted prompt gets a more useful
 // retry instruction without changing the MCP contract or output.
 export const EMPTY_SEARCH_MEAL_HINT =
-  "No restaurant or dish matched. If the user named a specific restaurant, say it was not found. If the words describe a meal (lunch, light, spicy, jain, dinner), call search_restaurants again with no query, then get_menu and choose safe dishes.";
+  "No restaurant or dish matched. If the user named a specific restaurant, say it was not found. If the words describe a meal (lunch, light, spicy, jain, dinner), call search_restaurants again with no query, then get_menu and choose safe dishes. If the user asked for a category and nothing matches, tell them it isn't available. Do not substitute other food.";
 
 export const REPLY_GUARD_FALLBACK =
   "Please name a dish you'd like, and I'll check what's available.";
@@ -14,9 +14,42 @@ export const REPLY_GUARD_FALLBACK =
 export const EMPTY_REPLY_FALLBACK =
   "I couldn't complete that. Please tell me the dish or cuisine you want.";
 
+export const EMPTY_REPLY_NO_RESULTS_INSTRUCTION =
+  "The last tool call returned no results. Search again with a dish or restaurant name only, or ask the user one question.";
+
 export function emptyReplyRetryInstruction(errorMessage: string): string {
   const message = errorMessage.trim().replace(/\.+$/, "");
   return `The last tool call failed: ${message}. Fix the arguments and retry, or ask the user one question.`;
+}
+
+// One shared text normalizer for matching model text and tool data. Unicode
+// spaces (such as the narrow no-break spaces from real model replies) can make
+// two visually identical names fail a substring match, so fold them first.
+const UNICODE_SPACE_PATTERN =
+  /[\u00A0\u1680\u180E\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/g;
+const ZERO_WIDTH_PATTERN = /[\u200B-\u200F\u2060-\u2064\uFEFF]/g;
+
+export function normalizeText(value: string): string {
+  return value
+    .normalize("NFKC")
+    .replace(UNICODE_SPACE_PATTERN, " ")
+    .replace(ZERO_WIDTH_PATTERN, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function replaceUnicodeSpacesInValue(value: unknown): unknown {
+  if (typeof value === "string") return value.replace(UNICODE_SPACE_PATTERN, " ");
+  if (Array.isArray(value)) return value.map(replaceUnicodeSpacesInValue);
+  if (isRecord(value)) {
+    const next: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(value)) {
+      next[key] = replaceUnicodeSpacesInValue(child);
+    }
+    return next;
+  }
+  return value;
 }
 
 export function toolResultErrorMessage(data: unknown): string {
@@ -276,7 +309,9 @@ export function cleanToolArgs(
   const cleaned: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(args)) {
     if (!required.has(key) && (value === "" || value === null)) continue;
-    cleaned[key] = value;
+    // Keep the caller's casing and wording, but replace Unicode spaces so the
+    // MCP server receives a plain space in every string argument.
+    cleaned[key] = replaceUnicodeSpacesInValue(value);
   }
   return cleaned;
 }
@@ -426,7 +461,7 @@ function summarizeDishToolResult(
       entries.push({
         group: groupIndex,
         text: `${id} ${dishName}${price}`,
-        offered: assistantText.includes(dishName.toLowerCase()),
+        offered: assistantText.includes(normalizeText(dishName)),
         safe: raw.safe_for_you === true,
         order: order++,
       });
@@ -575,13 +610,11 @@ const REPLY_GUARD_IGNORED_NAMES = new Set([
 ]);
 
 function normalizeGuardText(value: string): string {
-  return value
+  return normalizeText(value)
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ")
-    .trim()
-    .replace(/\s+/g, " ");
+    .trim();
 }
 
 function parseGuardNumber(raw: string): number {
@@ -790,11 +823,12 @@ export function trimHistory(messages: ChatMessage[], maxTurns = MAX_HISTORY_TURN
   }
 
   const retained = messages.slice(startIndex);
-  const assistantText = retained
-    .filter((message) => message.role === "assistant")
-    .map((message) => message.content)
-    .join("\n")
-    .toLowerCase();
+  const assistantText = normalizeText(
+    retained
+      .filter((message) => message.role === "assistant")
+      .map((message) => message.content)
+      .join("\n"),
+  );
   const result: ChatMessage[] = [];
   for (const message of retained) {
     let content = message.content.trim();
