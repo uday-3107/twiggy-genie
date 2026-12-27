@@ -4,7 +4,7 @@ Working log. Update at the end of every work session: what is done, what is in p
 
 ## Current focus
 - **Phase:** Day 6 complete — UI, evals and docs complete
-- **Next:** Re-check eval intents 1 and 20 on Sunday; final live order test; submission
+- **Next:** Final live smoke test; submission
 - **Working on:** nothing in progress
 - **Files in progress:** none
 
@@ -82,7 +82,7 @@ Working log. Update at the end of every work session: what is done, what is in p
 - [x] Earlier runs: first 9 intents scored 33% because the eval fixed reply collided with the add gate (harness bug, fixed); second run scored 66.7% and exposed stripped model-facing schema bounds letting a rupee amount reach `max_price_band` and history summaries losing dish ids (both fixed)
 - [x] Fixes landed after the 27-intent run: empty-reply retry after empty search, shared Unicode-space normalizer (gate, reply guard, history summary, tool args), named-dish rule in the add gate, `search_restaurants` query description
 - [x] Eval docs updated in `README.md`, `memory.md` and `DECISIONS.md` after the 27-intent run
-- [ ] Re-check eval intents 1 and 20 pending on Sunday; no result reported yet
+- [x] Re-check run `2026-12-27T02-53-49-830Z` (intents 1 and 20 only, after the fixes, local built server, free-tier models; separate from the 27-intent run): intent 1 passed (4 turns, 5 tool calls, 0 violations); intent 20 failed scripted `max_total:150` with an honest reply that no dessert under Rs 150 was available (Mumbai has no dessert-cuisine restaurant, so the intent is unattainable); totals: 2 finished (1 passed, 1 failed), 0 violations, 3.50 average tool calls, p50 1,377 ms / p95 4,488 ms, 21,817 tokens in / 778 out, cost 0; model share gpt-oss-120b 60%, gpt-oss-20b 40%; summary `eval/results/2026-12-27T02-53-49-830Z.summary.md`
 
 ### UI polish and docs (done, live-verified)
 - [x] Signed-out landing story page (hero, "A familiar night", real-dish example conversation, stats, how it works, four locks, MCP note, closing CTA) and separate auth view opened by Start ordering / Log in
@@ -93,9 +93,8 @@ Working log. Update at the end of every work session: what is done, what is in p
 - [x] Docs refreshed: `README.md` restructured (badges, TOC, grouped features, tree with eval summaries, verified tables, guardrails, decisions, testing, evals, limitations), `DECISIONS.md` UI/history entries, `memory.md` status; `ARCHITECTURE.md` left read-only with stale items reported
 
 ## Next up
-1. Re-check eval intents 1 and 20 on Sunday
-2. Final live order test
-3. Submission
+1. Final live smoke test
+2. Submission
 
 ## Open items
 - `GROQ_API_KEY`, `GROQ_MODELS`: needed for agent work; keep out of git

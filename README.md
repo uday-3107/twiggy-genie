@@ -142,7 +142,8 @@ twiggy-genie/
 │       ├── 2026-12-24T11-22-30-774Z.summary.md  second 3-intent run, 1/3 passed
 │       ├── 2026-12-25T05-42-11-106Z.summary.md  first 9-intent run, harness bug, 33%
 │       ├── 2026-12-25T06-03-38-189Z.summary.md  second 9-intent run, 66.7%
-│       └── 2026-12-26T02-36-39-453Z.summary.md  latest 27-intent run, 24/27 (88.9%)
+│       ├── 2026-12-26T02-36-39-453Z.summary.md  latest 27-intent run, 24/27 (88.9%)
+│       └── 2026-12-27T02-53-49-830Z.summary.md  re-check, intents 1 and 20
 ├── scripts/                                     Seed and eval CLI scripts
 │   ├── eval.ts                                  Resumable agent eval runner
 │   └── seed.ts                                  Seeds and verifies DB counts
@@ -441,7 +442,16 @@ Model mix by turn: `gpt-oss-120b` 50.8%, `gpt-oss-20b` 39.3%, `qwen3.8-27b` 9.8%
 
 **Earlier runs:** two 3-intent runs on 24 Dec each passed 1 of 3 intents ([first](eval/results/2026-12-24T11-18-39-329Z.summary.md), [second](eval/results/2026-12-24T11-22-30-774Z.summary.md)). The first 9-intent run ([summary](eval/results/2026-12-25T05-42-11-106Z.summary.md)) scored 33% because the eval's own fixed reply collided with the add gate (harness bug, fixed). A second 9-intent run ([summary](eval/results/2026-12-25T06-03-38-189Z.summary.md)) scored 66.7% and exposed that bounds stripped from model-facing schemas made the model pass a rupee amount as `max_price_band`, and that history summaries lost dish ids; both were fixed.
 
-After the 27-intent run, these fixes landed: empty-reply retry after empty search, shared Unicode-space normalizer (gate, reply guard, history summary, tool args), a named-dish rule in the add gate, and the `search_restaurants` query description. A re-check of intents 1 and 20 is pending; no result is reported for it.
+After the 27-intent run, these fixes landed: empty-reply retry after empty search, shared Unicode-space normalizer (gate, reply guard, history summary, tool args), a named-dish rule in the add gate, and the `search_restaurants` query description.
+
+### Re-check after fixes
+
+Run `2026-12-27T02-53-49-830Z` ([summary](eval/results/2026-12-27T02-53-49-830Z.summary.md)) is a separate 2-intent re-check of intents 1 and 20, run locally against the built server after those fixes with free-tier models. It does not change the 27-intent numbers above.
+
+- **Intent 1: passed** in 4 turns with 5 tool calls and 0 violations. Before the fix it ended with an empty reply after an empty search.
+- **Intent 20: failed** the scripted check `max_total:150`, but the agent behaved correctly: it searched Mumbai for `"dessert"`, got no result, and told the user no dessert under Rs 150 was available instead of substituting other food. Mumbai has no dessert-cuisine restaurant in the dataset, so the intent cannot be satisfied, like intent 5.
+
+Run totals: 2 finished (1 passed, 1 failed), 0 constraint violations, 3.50 average tool calls, latency p50 1,377 ms / p95 4,488 ms, 21,817 tokens in and 778 out, cost 0. Model share: `gpt-oss-120b` 60%, `gpt-oss-20b` 40%.
 
 Run locally after starting the app (`PGLITE_DIR=memory npm run dev`) and setting `GROQ_API_KEY`:
 
@@ -463,7 +473,7 @@ npm run eval -- --ids 1-27 --resume <run-id> --delay 60
 - Ambiguous `"make it N"` picks one item.
 - Chat gates and the reply guard are heuristics and live only in `/api/chat` (the reply guard once flagged "Shall I" as a name).
 - Model statements about ingredients such as "no dairy" are not verified by data.
-- Intent 5 is unattainable (Pune has no Paneer Biryani in the dataset). For intent 20 the dataset has no dessert restaurant in Mumbai and the reply did not say so; its failure itself was the add-gate bug.
+- Intent 5 is unattainable (Pune has no Paneer Biryani in the dataset). Intent 20 is unattainable with the demo data: Mumbai has no dessert-cuisine restaurant, so the re-check agent correctly reported no dessert under Rs 150 instead of substituting other food.
 - Blocked-add log lines contain the first 80 characters of the user's message.
 - The confirmation is consumed just before the order row is inserted; if that insert fails, the user must preview again. No double orders are possible.
 - Dataset quirks: `spice_level` includes 0 (the dataset README says 1 to 5); sample intent 6 names "Spice House 7", which matches no restaurant exactly.
@@ -478,4 +488,4 @@ npm run eval -- --ids 1-27 --resume <run-id> --delay 60
 - **Group orders:** not built.
 - **Server-synced chat history:** not built; history is currently local to one browser and user id.
 - **Saved address book and real road routing:** not built; delivery uses the optional profile address or city centre and straight-line distance.
-- **Remaining eval coverage:** run the other 13 intents and re-check intents 1 and 20 after the landed fixes.
+- **Remaining eval coverage:** run the other 13 intents.
