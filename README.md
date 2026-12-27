@@ -15,16 +15,19 @@ A food-ordering backend, authenticated MCP server, and Genie chat app where alle
 
 - [Overview](#overview)
 - [Features](#features)
+- [Feature status](#feature-status)
 - [Tech stack](#tech-stack)
 - [Architecture](#architecture)
 - [Project structure](#project-structure)
 - [Getting started](#getting-started)
 - [Usage](#usage)
+- [Test logins](#test-logins)
 - [API reference](#api-reference)
 - [Safety and guardrails](#safety-and-guardrails)
 - [Engineering decisions](#engineering-decisions)
 - [Testing](#testing)
 - [Evals](#evals)
+- [AI usage log](#ai-usage-log)
 - [Limitations and future improvements](#limitations-and-future-improvements)
 
 ## Overview
@@ -72,6 +75,24 @@ Twiggy Genie is a food-ordering backend, an authenticated MCP server, and a stre
 - Signed-in full-height shell with a collapsible sidebar (New chat, chat history, profile with Switch profile / Log out), chat column, and order column. Below 1024px the sidebar becomes a drawer; below 768px the cart becomes a bottom sheet. The desktop sidebar open/closed preference is stored in `localStorage` (`twiggy_genie_sidebar_open`).
 - Chat history is browser-only in `localStorage` under `twiggy_genie_history_<userId>` (max 10 chats, 40 messages each, saved after a reply completes; nothing is saved without a user id). It stores only role, text, tool name and status, is not synced, is cleared for that user on Log out, and opens past chats read-only with the banner "Past chat. Start a new chat to continue." The auth token is also stored in `localStorage` (`twiggy_genie_token`).
 - Landing stats are a static constant dated 26 Dec 2026 from run `2026-12-26T02-36-39-453Z`: 0 safety violations across 27 scripted conversations, 24 of 27 conversations completed end to end, 120 restaurants and 3,000 dishes, and 9 MCP tools. Update them if the eval is rerun.
+
+## Feature status
+
+| Item | Status | Note |
+| --- | --- | --- |
+| M1 — Auth and profile | Built | |
+| M2 — Commerce API | Built | |
+| M3 — MCP tools | Built | |
+| M4 — Genie agent | Built | |
+| M5 — Guardrails in code | Built | |
+| M6 — Eval script | Built | |
+| G1 — Streaming and tool trace | Built | |
+| G2 — Preference memory | Not built | |
+| G3 — Live order tracking in chat | Not built | The cart panel polls order status. |
+| Bonus items — voice, Hinglish, group orders, suggestions | Not built | |
+| Evals | 27 of 40 intents run | 24 passed, 0 constraint violations; intents 5 and 20 are unattainable with the dataset; the other 13 intents were not run. |
+
+The chat gates and the reply guard are heuristics; the MCP server's checks are the enforced layer.
 
 ## Tech stack
 
@@ -265,7 +286,7 @@ DATABASE_URL='postgresql://user:password@host:5432/db' npm run dev
 
 ### Environment variables
 
-Set variables in your shell or in `.env.local`; never commit secrets. There is no `.env.example` in the repo.
+Set variables in your shell or in `.env.local`; never commit secrets. Copy `.env.example` to `.env.local` and set `GROQ_API_KEY`.
 
 | Variable | Required | Example | Purpose |
 | --- | --- | --- | --- |
@@ -330,6 +351,34 @@ Point any Streamable HTTP MCP client at `http://localhost:3000/mcp` (deployed: `
 4. Connect, list tools (expect 9), then call `search_restaurants`, `get_menu`, `add_to_cart`, `update_cart_item`, `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order`.
 
 For the deployed app, use `https://twiggy-genie-five-pi.vercel.app/mcp`.
+
+## Test logins
+
+Token requests (`POST /api/eval/token`), the four diet values (`veg`, `jain`, `eggetarian`, `nonveg`) and the `{token}` response are covered in [Get a test token, sign up, or log in](#get-a-test-token-sign-up-or-log-in). For the live deployment:
+
+```bash
+curl -s -X POST https://twiggy-genie-five-pi.vercel.app/api/eval/token \
+  -H "content-type: application/json" \
+  -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
+# {"token":"tw_..."}
+```
+
+Sign up and log in with email and password (sample values only; password min 8 characters). Set `B` to `https://twiggy-genie-five-pi.vercel.app` for the live deployment or `http://localhost:3000` locally:
+
+```bash
+B=https://twiggy-genie-five-pi.vercel.app
+# B=http://localhost:3000
+
+curl -s -X POST "$B/api/auth/signup" \
+  -H "content-type: application/json" \
+  -d '{"email":"test@example.com","password":"test-password-123","diet":"veg","city":"Bengaluru"}'
+
+curl -s -X POST "$B/api/auth/login" \
+  -H "content-type: application/json" \
+  -d '{"email":"test@example.com","password":"test-password-123"}'
+```
+
+Both routes return `{token, user}` (signup returns 201).
 
 ## API reference
 
@@ -461,6 +510,20 @@ npm run eval -- --ids 1-27 --resume <run-id> --delay 60
 ```
 
 `--resume <run-id>` reuses an existing run id and retries unfinished intents. Env vars: `EVAL_BASE_URL` (default `http://localhost:3000`), `EVAL_PRICE_IN_PER_M` and `EVAL_PRICE_OUT_PER_M` (price estimate inputs, default `0`), plus the app's `GROQ_API_KEY` and optional `GROQ_MODELS`.
+
+## AI usage log
+
+I used Claude (chat) for planning, writing prompts, and reviewing transcripts and test output; it had no access to my repo or machine. The code was written by AI coding models I directed with those prompts: DeepSeek V4.1 Flash through OpenCode, and Google Antigravity. I reviewed every proposal before approving it, ran all tests and checks myself, made all git commits, created the Neon and Vercel accounts and the Groq key, and deployed. At runtime the app's agent uses Groq free-tier models (the three ids in `GROQ_MODELS`) through the Vercel AI SDK; no paid API is used.
+
+### What I decided myself
+
+- TypeScript for the whole stack instead of a Python backend, because I wanted code I could read and explain myself.
+- Wrote the PRD, architecture, rules, phases and design docs before any code, and kept a memory.md log so each AI coding session knew what was done.
+- Groq free tier only, with a three-model fallback chain handled in code, so a daily limit on one model does not stop the agent.
+- Deployed the API and MCP server to Vercel and Neon before the UI existed, so I could test the real MCP endpoint on a live URL.
+- Rejected the first landing page as generic. I asked for a story-led page, with the sign-up form opening only after "Start ordering".
+- Chose browser-only chat history (localStorage, per user, read-only past chats, cleared on log out) so no chat text is stored on the server.
+- Kept the two unattainable eval intents (5 and 20) as failures in the report, with the dataset reason, instead of relabelling them as passed.
 
 ## Limitations and future improvements
 
